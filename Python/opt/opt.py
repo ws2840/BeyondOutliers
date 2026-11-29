@@ -17,7 +17,7 @@ SPREAD_COST_PATH = DATA_DIR / "spread" / "1h_bar.parquet"
 @dataclass
 class PortfolioSetting:
     initial_capital: float = 1e8          
-    risk_aversion: float = 1e8     # risk aversion
+    risk_aversion: float = 6.5 * 1e-8     # risk aversion
 
 class Simulator:
     def __init__(self, begin, end):
