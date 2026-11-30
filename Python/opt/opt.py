@@ -28,6 +28,7 @@ class PortfolioSetting:
     risk_aversion: float = 5.7e-7
     spread_cost_aversion: float = 1            # weight on the one-way spread cost; 2 prices the round trip against a 1-day alpha
     max_gross: float = 2e8                      # limit on the gross dollar book, sum of |positions|
+    lot_size: int = 100                         # trades are rounded to multiples of lot_size shares
 
 
 class Simulator:
@@ -35,7 +36,7 @@ class Simulator:
     at each decision hour pick dollar holdings h maximizing  f'h - lambda * h' Sigma h - spread_cost_aversion * a'|h - h0|,
     alpha minus active risk penalty minus transaction cost, subject to sum|h| <= max_gross. f is the 1-day forecast,
     Sigma = L F L' + D^2 the factor risk model, a = half spread / price (so a'|h - h0| = half spread * shares traded)
-    and h0 the current holdings. Holdings are whole shares marked at the bar close; trades are rounded to whole shares
+    and h0 the current holdings. Holdings are whole shares marked at the bar close; trades are rounded to lots of lot_size shares
     and paid from cash, along with their spread cost. Splits scale the shares and dividends are paid to cash."""
 
     def __init__(self, model_name, begin, end, portfolio_setting=PortfolioSetting()):
@@ -104,13 +105,15 @@ class Simulator:
             self.last_bar = bar.combine_first(self.last_bar)
 
         def post_optimize(ts, target, price, half_spread, mid):
-            """Round the optimal dollar targets to whole shares (odd lot size 1) and trade to them at the ts close,
+            """Round the trades to the optimal dollar targets to lots of lot_size shares and trade at the ts close,
             paying the trades and their spread cost (half spread * |shares|) from cash. Held tickers outside the universe
-            are closed, at their last close when they have no bar at ts. Records the trades and post-trade positions
+            are closed in full (odd lot included), at their last close when they have no bar at ts. Records the trades and post-trade positions
             and returns the hour's spread cost and turnover (sum|trade| / 2)."""
             target = target.reindex(self.shares.index.union(target.index)).fillna(0.0)
             price = price.combine_first(self.last_bar["close"].reindex(self.shares.index))
-            shares = ((target / price).round() - self.shares.reindex(target.index).fillna(0.0)).fillna(0.0)
+            current = self.shares.reindex(target.index).fillna(0.0)
+            shares = ((target / price - current) / s.lot_size).round() * s.lot_size
+            shares = shares.where(target != 0, -current).fillna(0.0)  # target 0: ticker left the universe, close it
             shares = shares[shares != 0]
             trade = shares * price[shares.index]
             spread_cost = half_spread.reindex(shares.index).fillna(0.0) * shares.abs()
