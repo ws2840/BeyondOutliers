@@ -1,0 +1,362 @@
+---
+title: "Forecast Analytics Report"
+subtitle: "BeyondOutliers | One-trading-day forward residual returns"
+format:
+  pdf:
+    documentclass: article
+    fontsize: 10pt
+    papersize: letter
+    geometry: margin=0.7in
+    linestretch: 0.95
+    toc: false
+    fig-pos: H
+    number-sections: false
+    include-in-header:
+      text: |
+        \usepackage{needspace}
+        \setlength{\parskip}{3pt}
+        \setlength{\parindent}{0pt}
+  html:
+    toc: true
+    number-sections: false
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: false
+jupyter: python3
+---
+
+```{python}
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import Markdown, display
+
+# Run forecast_analytics.py first. ANALYTICS_DIR may be absolute or repo-relative.
+ROOT = next((p for p in (Path.cwd(), *Path.cwd().parents)
+             if (p / "Python/analytics/forecast_analytics.py").is_file()), None)
+if ROOT is None:
+    raise FileNotFoundError("Render from inside BeyondOutliers; place the updated Python module in Python/analytics/.")
+OUT = ROOT / os.environ.get("ANALYTICS_DIR", "data/forecast_analytics/test")
+if not (OUT / "metadata.json").is_file():
+    raise FileNotFoundError(f"Missing analytics results: {OUT}. Run forecast_analytics.py first.")
+meta = json.loads((OUT / "metadata.json").read_text())
+if meta.get("schema_version") != 2:
+    raise ValueError("Results are from an older analytics version. Rerun the updated forecast_analytics.py.")
+MODELS = meta["models"]
+MULTI = len(MODELS) > 1
+HAS_COMMON = meta["comparison_status"] == "ok"
+SCOPE = "common" if MULTI and HAS_COMMON else "individual"
+
+def read(name):
+    path = OUT / f"{name}.csv"
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}; rerun analytics for this output directory.")
+    return pd.read_csv(path)
+
+own = read("individual_summary").set_index("model").reindex(MODELS)
+common = read("common_sample_summary").set_index("model").reindex(MODELS)
+score = common if SCOPE == "common" else own
+coverage = read("sample_coverage")
+dist = read("forecast_distribution")
+position = read("position_summary")
+quintiles = read(f"{SCOPE}_quintiles")
+daily = read(f"{SCOPE}_daily")
+if not daily.empty:
+    daily["date"] = pd.to_datetime(daily.date)
+
+# Short report labels; the CSVs retain full model IDs and all metrics.
+short = {m: (f"M{i+1}" if len(m)>18 else m) for i,m in enumerate(MODELS)}
+if len(set(short.values())) != len(short):
+    short = {m:f"M{i+1}" for i,m in enumerate(MODELS)}
+
+def md(text):
+    display(Markdown(text))
+
+def table(frame, columns=None, digits=3, model_index=False, percent=(), integers=()):
+    """Render compact markdown tables; no tabulate dependency."""
+    d = frame.copy()
+    if model_index:
+        d = d.rename_axis("model").reset_index()
+    if "model" in d.columns:
+        d["model"] = d.model.map(lambda m: short.get(m,m))
+    if columns:
+        d = d[list(columns)].copy()
+    if d.empty:
+        md("*No eligible observations.*")
+        return
+    def cell(v, col):
+        if pd.isna(v):
+            return "NA"
+        if col in percent:
+            return f"{100*float(v):.2f}%"
+        if col in integers:
+            return f"{float(v):,.0f}"
+        if isinstance(v, (int, np.integer)):
+            return f"{v:,}"
+        if isinstance(v, (float, np.floating)):
+            return f"{v:.{digits.get(col,3) if isinstance(digits,dict) else digits}f}"
+        return str(v).replace("|", r"\|").replace("\n", " ")
+    headers = [str(columns[c] if columns else c) for c in d.columns]
+    rows = ["| " + " | ".join(headers) + " |", "| " + " | ".join(["---"]*len(headers)) + " |"]
+    rows += ["| " + " | ".join(cell(v,c) for v,c in zip(row,d.columns)) + " |"
+             for row in d.itertuples(index=False,name=None)]
+    md("\n".join(rows))
+
+md(f"**Evaluation:** {meta['phase'].title()}, {meta['start'][:10]} to {meta['end_exclusive'][:10]} (exclusive). "
+   f"**Models:** {len(MODELS)}. **Target:** one-trading-day forward residual return. "
+   f"**Decision times:** 10:00–15:00 ET. **HAC:** {meta['hac_lags']} observed-day lags; "
+   f"minimum {meta['min_cs']} stocks per cross-section.")
+if any(k != v for k,v in short.items()):
+    md("**Model key:** " + "; ".join(f"{v} = `{k}`" for k,v in short.items()))
+if meta.get("purged_validation_day"):
+    md(f"**Validation boundary:** {meta['purged_validation_day']} excluded to avoid forward-label overlap.")
+if MULTI and not HAS_COMMON:
+    md("**Coverage warning:** No shared valid IC timestamps. Individual results are shown; comparative and ensemble inference is unavailable.")
+```
+
+## 1. Forecast performance and coverage
+
+**Notation and sample.** Let $f_{i,t}^{(m)}$ denote model $m$'s predicted return for stock $i$ at decision time $t$, and $y_{i,t}$ the team's one-trading-day forward residual return (sum of the next seven residual-return bars). Both are decimal returns; $1\,\mathrm{bp}=10^{-4}$. Let $A_m$ be the finite forecast stock-time keys, $Y$ the finite target keys, $A_*=\bigcap_m A_m$, and $S_m=A_m\cap Y$ (individual) or $S_*=A_*\cap Y$ (common). At time $t$, $S_t$ is the stock cross-section for the selected sample and $n_t=|S_t|$. Suppress the model superscript when clear.
+
+For timestamp statistics $z_t$, define the equal-time daily mean and equal-day evaluation mean:
+
+$$z_d=\frac{1}{|T_d|}\sum_{t\in T_d}z_t,\qquad \bar z=\frac{1}{N}\sum_{d=1}^{N}z_d,$$
+
+where $T_d$ contains the eligible decision times on day $d$ and $N$ counts observed valid days. Individual IC requires at least the configured minimum stock count and nonconstant forecasts and targets; common IC requires defined ICs for every submitted model. Invalid cross-sections are excluded, not filled with zero.
+
+**Pearson and rank IC.** With cross-sectional means $\bar f_t$ and $\bar y_t$,
+
+$$IC_t=\frac{\sum_{i\in S_t}(f_{i,t}-\bar f_t)(y_{i,t}-\bar y_t)}{\sqrt{\sum_{i\in S_t}(f_{i,t}-\bar f_t)^2\sum_{i\in S_t}(y_{i,t}-\bar y_t)^2}}.$$
+
+$$RankIC_t=\operatorname{Corr}_i(\operatorname{rank}_i(f_{i,t}),\operatorname{rank}_i(y_{i,t})).$$
+
+Spearman ranks use average ranks for ties. Reported IC and Rank IC are $\overline{IC_d}$ and $\overline{RankIC_d}$. The sample standard deviation and annualized ICIR are
+
+$$s_z=\sqrt{\frac{1}{N-1}\sum_d(z_d-\bar z)^2},\qquad ICIR=\sqrt{252}\frac{\overline{IC_d}}{s_{IC}},$$
+
+and positive IC share is $N^{-1}\sum_d\mathbf{1}\{IC_d>0\}$. Cumulative IC on day $d$ is $\sum_{j\le d} IC_j$ (similarly for Rank IC).
+
+**Newey--West HAC inference.** For a chronological daily series $z_d$, set $u_d=z_d-\bar z$ and $L=\min(\text{configured lags},N-1)$. The default is five observed-day lags:
+
+$$\hat\gamma_k=\frac{1}{N}\sum_{d=k+1}^{N}u_du_{d-k},\quad \hat\Omega=\hat\gamma_0+2\sum_{k=1}^{L}\left(1-\frac{k}{L+1}\right)\hat\gamma_k.$$
+
+$$SE_{HAC}=\sqrt{\hat\Omega/N},\qquad t_{HAC}(z;\mu_0)=\frac{\bar z-\mu_0}{SE_{HAC}}.$$
+
+The usual null is $\mu_0=0$; the calibration slope is also tested against one. The IC 95% interval is $\overline{IC_d}\pm1.96SE_{HAC}$. The procedure is approximate, counts observed days (not calendar gaps), and does not correct for multiple comparisons. Undefined statistics are reported as NA.
+
+**Coverage.** Let $A$ be the forecast-only key set for the chosen scope, $S=A\cap Y$, and $w^A_{i,t}$ the forecast-only weights defined in Section 4.
+
+$$C_{match}=\frac{|S|}{|A|},\quad C_{target}=\frac{|S|}{|Y|},\quad C_{weight}=\frac{\sum_{(i,t)\in S}|w^A_{i,t}|}{\sum_{(i,t)\in A}|w^A_{i,t}|}.$$
+
+Forecasts and matched observations are $|A|$ and $|S|$. For observed target times $T_Y$ and valid IC times $T_V$, time coverage is $|T_V|/|T_Y|$; day coverage is the analogous ratio of dates. Complete target days count dates for which every observed target time has valid IC. Small CS counts matched times with $0<n_t<\text{min\_cs}$; Constant counts sufficiently large matched times with constant forecast or target; Other excluded counts the remaining matched times with undefined/excluded IC. The denominator is observed finite targets, not an independent exchange calendar.
+
+```{python}
+md("**Individual samples** (each model's own matched keys).")
+cols = {"model":"Model", "mean_ic":"IC", "mean_rank_ic":"Rank IC", "hac_t_ic":"HAC t", "annualized_icir":"ICIR", "valid_days":"Days", "target_coverage":"Target %"}
+table(own, cols, digits=4, model_index=True, percent=["target_coverage"], integers=["valid_days"])
+if MULTI and HAS_COMMON:
+    md(f"**Common sample:** {meta['common_matched_rows']:,} matched stock-time keys before IC filtering; "
+       f"{meta['common_valid_ic_timestamps']:,} valid decision times.")
+    table(common, {"model":"Model","mean_ic":"IC","mean_rank_ic":"Rank IC","hac_t_ic":"HAC t","hac_t_rank_ic":"Rank t","annualized_icir":"ICIR","q_spread_bps":"Spread (bp)"},
+          digits={"mean_ic":4,"mean_rank_ic":4,"hac_t_ic":2,"hac_t_rank_ic":2,"annualized_icir":2,"q_spread_bps":2}, model_index=True)
+md("**Coverage and exclusions** (individual samples). Match is the fraction of finite forecasts with a target; weighted coverage uses forecast-only absolute weights.")
+table(own, {"model":"Model","forecast_rows":"Forecasts","matched_rows":"Matched","forecast_matching":"Match %","weighted_return_coverage":"Wt. cov. %"},
+      model_index=True, percent=["forecast_matching","weighted_return_coverage"], integers=["forecast_rows","matched_rows"])
+cs=coverage.loc[coverage.scope.eq(SCOPE)]
+md(f"**Time coverage ({SCOPE} sample).** Denominator: observed finite team target timestamps, not all calendar sessions.")
+table(cs, {"model":"Model","valid_timestamp_share":"Valid times %","complete_target_days":"Complete days","small_cs_timestamps":"Small CS","constant_cs_timestamps":"Constant","other_excluded_timestamps":"Other excl."},
+      percent=["valid_timestamp_share"], integers=["complete_target_days","small_cs_timestamps","constant_cs_timestamps","other_excluded_timestamps"])
+```
+
+```{python}
+#| fig-width: 7
+#| fig-height: 2.1
+if not daily.empty:
+    fig, ax = plt.subplots(figsize=(7,2.1))
+    for m,g in daily.groupby("model",sort=False):
+        g=g.sort_values("date")
+        ax.plot(g.date,g.ic.cumsum(),lw=1.2,label=short.get(m,m))
+        if not MULTI:
+            ax.plot(g.date,g.rank_ic.cumsum(),lw=1.1,ls="--",label="Rank IC")
+    ax.axhline(0,color="k",lw=.5); ax.set(title=f"Cumulative daily IC ({SCOPE} sample)",ylabel="Sum of IC")
+    ax.legend(fontsize=8,ncol=min(3,len(MODELS)+1)); ax.grid(alpha=.2); fig.tight_layout(); plt.show(); plt.close(fig)
+```
+
+## 2. Calibration and forecast distribution
+
+**OLS calibration.** At each eligible timestamp, regress the realized return on the forecast with an intercept (a diagnostic regression, not model refitting):
+
+$$y_{i,t}=\alpha_t+\beta_t f_{i,t}+\epsilon_{i,t},\quad \hat\beta_t=\frac{\sum_i(f_{i,t}-\bar f_t)(y_{i,t}-\bar y_t)}{\sum_i(f_{i,t}-\bar f_t)^2},$$
+
+$$\hat\alpha_t=\bar y_t-\hat\beta_t\bar f_t,\qquad b_t=\frac{1}{n_t}\sum_i(f_{i,t}-y_{i,t}).$$
+
+Report the equal-day means of slope, intercept and forecast bias $b_t$. HAC slope tests use daily slopes with nulls zero and one. Intercept and bias are converted to bp. A calibrated return forecast ideally has slope one and intercept zero.
+
+**Prediction accuracy.** Over all eligible matched stock-time observations $\mathcal E$ (pooled, not equal-day weighted),
+
+$$RMSE=10^4\sqrt{\frac{\sum_{(i,t)\in\mathcal E}(y_{i,t}-f_{i,t})^2}{|\mathcal E|}},\quad R^2_{OOS,0}=1-\frac{\sum_{\mathcal E}(y_{i,t}-f_{i,t})^2}{\sum_{\mathcal E} y_{i,t}^2}.$$
+
+RMSE is in bp; OOS $R^2$ is relative to predicting zero, not the in-sample OLS $R^2$.
+
+**Forecast distribution.** Let $x_j$ be the $n$ finite forecasts pooled on forecast-only keys $A$, with mean $\bar x=n^{-1}\sum_jx_j$ and sample SD $s_x=\sqrt{\sum_j(x_j-\bar x)^2/(n-1)}$. P01, P05, P50, P95 and P99 are empirical quantiles $Q_x(q)$ at $q=0.01,0.05,0.50,0.95,0.99$. For sorted values $x_{(1)}\le\cdots\le x_{(n)}$, pandas uses linear interpolation: $h=1+(n-1)q$, $k=\lfloor h\rfloor$, and $Q_x(q)=x_{(k)}+(h-k)(x_{(k+1)}-x_{(k)})$ (at $h=n$, use $x_{(n)}$). All forecast location and spread statistics are converted to bp. Min/max are the extreme observations; zero share is $n^{-1}\sum_j\mathbf1\{x_j=0\}$.
+
+The full CSV also reports bias-corrected sample skewness and excess kurtosis. With $m_r=n^{-1}\sum_j(x_j-\bar x)^r$ and nonzero variance,
+
+$$G_1=\frac{\sqrt{n(n-1)}}{n-2}\frac{m_3}{m_2^{3/2}},$$
+
+$$G_2=\frac{n-1}{(n-2)(n-3)}\left[(n+1)\left(\frac{m_4}{m_2^2}-3\right)+6\right].$$
+
+These require sufficient observations; pandas handles degenerate samples. The matched scale ratio is $s_f(S)/s_y(S)$, with sample SDs calculated on identical finite matched keys (before IC filtering).
+
+```{python}
+table(score, {"model":"Model","calibration_slope":"Slope","hac_t_slope_vs_one":"t vs 1","calibration_intercept_bps":"Intercept","forecast_bias_bps":"Bias","rmse_bps":"RMSE","oos_r2_vs_zero":"OOS R²"},
+      model_index=True,digits={"calibration_slope":3,"hac_t_slope_vs_one":2,"calibration_intercept_bps":3,"forecast_bias_bps":3,"rmse_bps":2,"oos_r2_vs_zero":6})
+table(dist.loc[dist.scope.eq(SCOPE)], {"model":"Model","mean_bps":"Mean","std_bps":"SD","p05_bps":"P05","p50_bps":"P50","p95_bps":"P95","matched_scale_ratio":"SD ratio"},digits=4)
+```
+
+## 3. Forecast buckets and tail statistics
+
+**Buckets and spreads.** At each eligible timestamp, stocks are sorted by forecast and partitioned into $K$ approximately equal-count buckets using `qcut` on ordinal ranks (ticker order breaks ties; default $K=5$). With bucket $B_{k,t}$,
+
+$$q_{k,t}=\frac{1}{|B_{k,t}|}\sum_{i\in B_{k,t}}y_{i,t},\qquad Q_k=10^4\overline{q_{k,d}},$$
+
+$$Spread=10^4\overline{(q_{K,d}-q_{1,d})},\qquad t_{spread}=t_{HAC}(q_{K,d}-q_{1,d};0).$$
+
+Bucket means and the spread use equal-time daily means, then equal-day means. The tail statistics P01/P05/P95/P99 are $10^4 Q_{y\mid k}(q)$, with $Q_{y\mid k}$ calculated on all pooled stock-time realized returns assigned to bucket $k$ (not on daily bucket means). The CSV also includes the count $N_k$ and positive-return share $N_k^{-1}\sum_{(i,t)\in B_k}\mathbf1\{y_{i,t}>0\}$. Buckets require at least $K$ stocks.
+
+```{python}
+if quintiles.empty:
+    md("*No eligible forecast buckets.*")
+else:
+    q = quintiles.pivot(index="model",columns="bucket",values="mean_bps").reindex(MODELS)
+    q.columns=[f"Q{int(k)}" for k in q.columns]
+    q["Spread"]=score.q_spread_bps
+    q["HAC t"]=score.hac_t_q_spread
+    table(q,model_index=True,digits=2)
+    if MULTI:
+        # Show extreme buckets for each model to keep team reports compact.
+        # Full tails for every bucket are in the CSV.
+        tails=quintiles.loc[quintiles.bucket.isin([1,meta["buckets"]])]
+    else:
+        tails=quintiles
+    table(tails,{"model":"Model","bucket":"Bucket","p01_bps":"P01","p05_bps":"P05","p95_bps":"P95","p99_bps":"P99"},digits=2,integers=["bucket"])
+```
+
+## 4. Signal-only positions and pseudo PnL
+
+**Pseudo weights.** For a stock cross-section $U_t$ (forecast-only for concentration/weighted coverage, matched for pseudo returns),
+
+$$w_{i,t}=\frac{f_{i,t}-\bar f_t}{\sum_{j\in U_t}|f_{j,t}-\bar f_t|},\qquad \sum_i w_{i,t}=0,\quad\sum_i|w_{i,t}|=1.$$
+
+Constant signals have all weights zero and no active book. Forecast-only concentration uses the selected forecast universe without filtering by future returns. On active books,
+
+$$HHI_t=\sum_iw_{i,t}^2,\quad N_{eff,t}=\frac{1}{HHI_t},\quad W_{max,t}=\max_i|w_{i,t}|,$$
+
+$$W_{10,t}=\sum_{i\in\text{largest }\min(10,n_t)\text{ absolute weights}}|w_{i,t}|.$$
+
+Concentration summaries average active timestamps within day and then across active days; mean effective N is the mean of the timestamp-level reciprocals, not the reciprocal of mean HHI. Active book share is the number of nonzero-gross books divided by the number of forecast-only books meeting the minimum cross-section size.
+
+**Matched-sample pseudo PnL.** Recompute weights on matched keys at each valid IC timestamp and define residual signal score $p_t=\sum_iw_{i,t}y_{i,t}$. Average available overlapping one-day books rather than summing them: $p_d=|T_d|^{-1}\sum_{t\in T_d}p_t$. Then
+
+$$Mean=10^4\bar p,\quad SharpeLike=\sqrt{252}\frac{\bar p}{s_p},\quad t_{PnL}=t_{HAC}(p_d;0).$$
+
+$$Hit=\frac{1}{N}\sum_d\mathbf1\{p_d>0\},\qquad P05=10^4 Q_p(0.05),$$
+
+$$TailMean=10^4\frac{\sum_{d:p_d\le Q_p(0.05)}p_d}{\#\{d:p_d\le Q_p(0.05)\}}.$$
+
+Cumulative pseudo PnL is $10^4\sum_{j\le d}p_j$ (additive bp, not compounded). These matched-sample positions condition on future target availability and are not an executable portfolio. No trading costs or financing are included.
+
+```{python}
+table(position.loc[position.scope.eq(SCOPE)], {"model":"Model","active_book_share":"Active %","mean_effective_n":"Effective N","mean_max_abs_weight":"Max wt. %","mean_top10_gross_share":"Top 10 %"},
+      percent=["active_book_share","mean_max_abs_weight","mean_top10_gross_share"],digits=2)
+md("**Matched-sample residual signal returns** (diagnostic only). Daily scores average overlapping one-day books. The Sharpe-like statistic uses daily scores and excludes all costs; it is not an executable portfolio Sharpe.")
+table(score,{"model":"Model","matched_pseudo_mean_bps":"Mean (bp)","hac_t_pseudo":"HAC t","matched_pseudo_sharpe_like":"Sharpe-like","pseudo_hit_rate":"Hit %","pseudo_p05_bps":"P05 (bp)","pseudo_tail_mean_bps":"Tail mean"},
+      model_index=True,percent=["pseudo_hit_rate"],digits=2)
+```
+
+```{python}
+#| fig-width: 7
+#| fig-height: 2
+if not daily.empty:
+    fig,ax=plt.subplots(figsize=(7,2))
+    for m,g in daily.groupby("model",sort=False):
+        g=g.sort_values("date")
+        ax.plot(g.date,1e4*g.matched_signal_return.cumsum(),lw=1.2,label=short.get(m,m))
+    ax.axhline(0,color="k",lw=.5); ax.set(title="Cumulative residual signal score (not a backtest)",ylabel="Additive bp")
+    ax.legend(fontsize=8,ncol=min(3,len(MODELS))); ax.grid(alpha=.2); fig.tight_layout(); plt.show(); plt.close(fig)
+```
+
+```{python}
+# Dynamic comparison section: do not show redundant one-model ensembles or correlation matrices.
+if MULTI:
+    md("## 5. Model comparison and ensemble diagnostics")
+    md(r"""**Forecast correlations.** For models $a,b$, on their shared forecast-only universe (the intersection of all submitted forecasts), compute
+
+$$\rho^{P}_{ab,t}=\operatorname{Corr}_i(f^{(a)}_{i,t},f^{(b)}_{i,t}),\qquad \rho^{S}_{ab,t}=\operatorname{Corr}_i(\operatorname{rank}_i f^{(a)}_{i,t},\operatorname{rank}_i f^{(b)}_{i,t}).$$
+
+Report the equal-day means of the daily averaged correlations. Times with too few stocks or any constant model are excluded. Daily IC correlation is $\operatorname{Corr}_d(IC^{(a)}_d,IC^{(b)}_d)$ on shared valid IC days.""")
+    for name,label in [("forecast_pearson_correlation","Pearson forecast correlation"),("forecast_spearman_correlation","Spearman forecast correlation"),("daily_ic_correlation","Daily IC correlation")]:
+        c=read(name)
+        c=c.set_index(c.columns[0])
+        c=c.reindex(index=MODELS,columns=MODELS).rename(columns=short)
+        md(f"**{label}**")
+        table(c,model_index=True,digits=3)
+    if HAS_COMMON:
+        md(f"**Paired IC differences vs. {short[meta['benchmark']]}** (same valid timestamps, then daily averaging).")
+        md(r"""For two candidates, $T_{ab,d}$ contains only timestamps where both ICs are defined on the same stock cross-section. Define
+
+$$\delta_{ab,d}=\frac{1}{|T_{ab,d}|}\sum_{t\in T_{ab,d}}(IC^{(a)}_t-IC^{(b)}_t),\qquad \Delta IC_{ab}=\overline{\delta_{ab,d}}.$$
+
+The paired t-statistic is $t_{HAC}(\delta_{ab,d};0)$; Days and Times count the paired observations.""")
+        delta=read("paired_ic_vs_benchmark")
+        table(delta,{"model":"Model","delta_ic":"Delta IC","hac_t_delta":"HAC t","days":"Days","timestamps":"Times"},digits=5,integers=["days","timestamps"])
+        md("**Ensemble:** " + ", ".join(f"{short[k]} = {v:.1%}" for k,v in meta["ensemble_weights"].items()) + ". Raw decimal-return forecasts are combined without standardization.")
+        md(r"""**Combination.** On common forecast-only keys, $f^{ens}_{i,t}=\sum_{m=1}^M a_m f^{(m)}_{i,t}$, where $a_m\ge0$ and $\sum_m a_m=1$. Equal weights are $a_m=1/M$. The optional validation-only rules use
+
+$$a_m=\frac{\max(s_m,0)}{\sum_j\max(s_j,0)},\qquad s_m=\overline{IC_m}^{val}\ \text{or}\ ICIR_m^{val}.$$
+
+All validation scores must be finite and at least one positive. Weights are frozen before test evaluation; the rules do not use test labels. All models must supply a forecast on a key, even if one receives zero weight. Ensemble evaluation starts with the base models' shared valid IC timestamps; individual candidates with undefined IC are omitted only from their own results.""")
+        e=read("ensemble_summary")
+        e=e.loc[e.model.isin([meta["ensemble_label"],"ensemble_equal"])].copy()
+        table(e,{"model":"Model","mean_ic":"IC","mean_rank_ic":"Rank IC","hac_t_ic":"HAC t","valid_timestamps":"Times","matched_pseudo_mean_bps":"Mean (bp)"},digits=4,integers=["valid_timestamps"])
+        ed=read("ensemble_ic_vs_benchmark")
+        table(ed.loc[ed.model.isin(e.model)],{"model":"Ensemble","delta_ic":"Paired delta IC","hac_t_delta":"HAC t","timestamps":"Times"},digits=5,integers=["timestamps"])
+        md(r"""**Leave-one-model-out.** For omitted model $m$ with $a_m<1$,
+
+$$f^{(-m)}_{i,t}=\sum_{j\ne m}\frac{a_j}{1-a_m}f^{(j)}_{i,t},\qquad \Delta IC_m=\overline{IC^{ens}-IC^{(-m)}}_{paired}.$$
+
+Use the same timestamp-paired daily difference and HAC test defined above. A constant candidate has undefined IC; removal is skipped if the remaining total weight is zero.""")
+        loo=read("leave_one_out").rename(columns={"removed_model":"model"})
+        table(loo,{"model":"Removed","delta_ic_full_minus_without":"Delta IC","hac_t_delta":"HAC t","days":"Days","timestamps":"Times"},digits=5,integers=["days","timestamps"])
+    else:
+        md("*No valid common sample; comparative IC and ensemble evaluation are unavailable.*")
+```
+
+```{python}
+md(f"## {6 if MULTI else 5}. Robustness and limitations")
+md(r"""**Time stability.** For decision hour $h$, report the mean of valid $IC_{d,h}$ across days; for calendar quarter $q$, report $|D_q|^{-1}\sum_{d\in D_q}IC_d$. The CSVs also contain the analogous Rank IC and HAC t-statistics. The optional rolling IC figure generated by Python uses $20^{-1}\sum_{j=d-19}^{d}IC_j$ over 20 observed valid days. These are descriptive stability diagnostics.""")
+if HAS_COMMON:
+    hours=read("ic_by_hour")
+    quarters=read("ic_by_quarter")
+    for d,col,label in [(hours,"hour","IC by decision hour"),(quarters,"quarter","IC by quarter")]:
+        if not d.empty:
+            w=d.pivot(index="model",columns=col,values="ic").reindex(MODELS)
+            w.columns=[str(c) for c in w.columns]
+            md(f"**{label}**")
+            if len(w.columns)>6:
+                # Long validation windows: keep tables narrow rather than overflow the PDF.
+                table(w.T.rename(columns=short).rename_axis("Period").reset_index(),digits=4)
+            else:
+                table(w,model_index=True,digits=4)
+md("**Limitations.** Forecasts and target units, information availability, and out-of-fold provenance must be verified by model authors. "
+   "Common samples cover the intersection of submitted forecasts, not the entire tradable universe. Constant or undersized cross-sections are excluded from IC-based metrics. "
+   "Pseudo positions evaluated on matched returns condition on future target availability; no execution, risk constraints or transaction costs are included. "
+   "HAC inference is approximate and does not adjust for multiple model comparisons. Test-period comparisons are descriptive; do not select models or weights on the test set and call that same set independent. "
+   "Risk-model integration is not required for this report. All detailed metrics, including full distributions and tail tables, are available in the analytics CSV output.")
+```
