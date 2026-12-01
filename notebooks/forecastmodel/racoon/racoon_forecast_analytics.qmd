@@ -1,0 +1,304 @@
+---
+title: "Forecast Analytics: Racoon Model"
+subtitle: "BeyondOutliers | 2025 held-out test"
+format:
+  pdf:
+    documentclass: article
+    fontsize: 10pt
+    papersize: letter
+    geometry: margin=0.65in
+    linestretch: 0.92
+    toc: false
+    number-sections: false
+    fig-pos: H
+    include-in-header:
+      text: |
+        \usepackage{titlesec}
+        \usepackage{titling}
+        \usepackage{longtable}
+        \setlength{\droptitle}{-2em}
+        \titlespacing*{\section}{0pt}{7pt}{3pt}
+        \titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.5em}{}
+        \AtBeginDocument{%
+          \setlength{\parskip}{3pt}%
+          \setlength{\parindent}{0pt}%
+          \setlength{\abovedisplayskip}{4pt}%
+          \setlength{\belowdisplayskip}{4pt}%
+          \setlength{\abovedisplayshortskip}{3pt}%
+          \setlength{\belowdisplayshortskip}{3pt}%
+          \setlength{\intextsep}{4pt}%
+          \setlength{\textfloatsep}{4pt}%
+          \setlength{\floatsep}{4pt}%
+          \setlength{\abovecaptionskip}{3pt}%
+          \setlength{\belowcaptionskip}{0pt}%
+          \renewcommand{\arraystretch}{0.93}%
+          \setlength{\LTpre}{3pt}%
+          \setlength{\LTpost}{3pt}%
+        }
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import display, Markdown
+
+MODEL = "racoon"
+TZ = "US/Eastern"
+START = pd.Timestamp("2025-01-01", tz=TZ)
+END = pd.Timestamp("2025-12-31", tz=TZ)  # exclusive
+HOURS = set(range(10, 16))
+NW_LAGS = 5
+MIN_CS = 2  # same as the research IC evaluator
+FEATURES = ["res_1h", "res_1d", "res_ema4", "ema_x_yield_change", "ema_x_yield_vol"]
+KEYS = ["ts", "ticker"]
+
+# Resolve from either repository root or the notebook's directory.
+ROOT = next((p for p in (Path.cwd(), *Path.cwd().parents)
+             if (p / "Python/forecasts/MODEL_racoon/params.json").is_file()
+             and (p / "data/target/1h_bar.parquet").is_file()), None)
+if ROOT is None:
+    raise FileNotFoundError("Run inside BeyondOutliers with model parameters and team data available.")
+MODEL_DIR = ROOT / "Python/forecasts/MODEL_racoon"
+DATA = ROOT / "data/forecasts" / MODEL
+p = json.loads((MODEL_DIR / "params.json").read_text())
+if (p["model"] != "M4_residual_rates" or p["features"] != FEATURES or
+        float(p["lambda"]) != 1 or p["fit_intercept"] or float(p["intercept"]) != 0 or
+        pd.Timestamp(p["training_end"]) >= START.tz_localize(None)):
+    raise ValueError("Unexpected frozen model specification; do not refit on 2025.")
+beta = pd.Series(p["params"], dtype=float).reindex(FEATURES)
+if not np.isfinite(beta).all():
+    raise ValueError("Invalid frozen coefficients")
+
+
+def table(frame, digits=4):
+    # Render compact tables in Quarto without optional tabulate dependency.
+    d = frame.reset_index()
+    def fmt(v):
+        if pd.isna(v):
+            return "NA"
+        if isinstance(v, (float, np.floating)):
+            return f"{v:.{digits}f}"
+        return str(v)
+    def esc(v):
+        return fmt(v).replace("|", r"\|")
+    rows = ["| " + " | ".join(map(esc, d.columns)) + " |",
+            "| " + " | ".join(["---"] * len(d.columns)) + " |"]
+    rows += ["| " + " | ".join(map(esc, row)) + " |" for row in d.itertuples(index=False, name=None)]
+    display(Markdown("\n".join(rows)))
+
+
+def panel(path, columns, check_hours=True):
+    d = pd.read_parquet(path).reset_index().rename(columns={"symbol": "ticker"})
+    if not set(KEYS + columns).issubset(d.columns):
+        raise ValueError(f"Unexpected schema: {path}")
+    d = d[KEYS + columns].copy()
+    d["ts"] = pd.to_datetime(d["ts"])
+    if d.ts.dt.tz is None:
+        raise ValueError(f"Timezone-aware timestamps required: {path}")
+    d["ts"] = d.ts.dt.tz_convert(TZ)
+    d = d.loc[d.ts.ge(START) & d.ts.lt(END)].copy()
+    if d[KEYS].isna().any().any() or d.duplicated(KEYS).any():
+        raise ValueError(f"Null or duplicate keys: {path}")
+    if check_hours and not (d.ts.dt.hour.isin(HOURS) & d.ts.eq(d.ts.dt.floor("h"))).all():
+        raise ValueError(f"Unexpected decision timestamps: {path}")
+    return d.sort_values(KEYS).reset_index(drop=True)
+
+
+def nw_t(s, lags=NW_LAGS):
+    # Bartlett/Newey-West long-run variance of chronological daily values.
+    # Lags count observed days; gaps in diagnostic series are disclosed below.
+    if isinstance(s, pd.Series):
+        s = s.sort_index()
+    z = np.asarray(s, dtype=float)
+    z = z[np.isfinite(z)]
+    n = len(z)
+    if n < 2:
+        return np.nan
+    d = z - z.mean()
+    lag = min(lags, n - 1)
+    lrv = d @ d / n + 2 * sum((1-k/(lag+1)) * (d[k:] @ d[:-k])/n for k in range(1, lag+1))
+    return z.mean() / np.sqrt(lrv/n) if lrv > 0 else np.nan
+
+
+def add_time(d):
+    return d.assign(date=d.ts.dt.tz_localize(None).dt.normalize(), hour=d.ts.dt.hour)
+
+
+forecast = panel(DATA / "forecast.parquet", ["forecast"])
+feature = panel(DATA / "feature1.parquet", FEATURES)
+target = panel(ROOT / "data/target/1h_bar.parquet", ["ret"])
+if forecast.empty or target.empty:
+    raise ValueError("No observations in 2025 test window")
+if not np.isfinite(forecast.forecast).all():
+    raise ValueError("Non-finite forecasts")
+repro = forecast.merge(feature, on=KEYS, how="outer", validate="one_to_one", indicator=True)
+if not repro._merge.eq("both").all() or not np.isfinite(repro[FEATURES].to_numpy(float)).all():
+    raise ValueError("Forecast and feature keys/values do not match")
+reconstructed = repro[FEATURES].to_numpy(float) @ beta.to_numpy()
+max_error = np.max(np.abs(repro.forecast.to_numpy() - reconstructed))
+if not np.allclose(repro.forecast, reconstructed, rtol=1e-8, atol=1e-12):
+    raise ValueError("Forecast does not reproduce frozen coefficients")
+
+target_valid = target.loc[np.isfinite(target.ret)].copy()
+df = add_time(repro.drop(columns="_merge").merge(target_valid, on=KEYS, how="inner", validate="one_to_one"))
+if df.empty:
+    raise ValueError("No matched forecasts and targets")
+```
+
+# 1. Model and test data
+
+Racoon predicts one-trading-day forward residual returns at 10:00--15:00 US/Eastern using no-intercept ridge ($\lambda=1$):
+
+$$\hat y_{i,t}=\beta_1 r^{res}_{i,t,1h}+\beta_2 r^{res}_{i,t,1d}+\beta_3 E_{i,t}+\beta_4 E_{i,t}\Delta Y_t+\beta_5 E_{i,t}V_t.$$
+
+| Feature | Definition |
+|:---|:---|
+| `res_1h` | Latest completed hourly residual return, $r^{res}_{i,t,1h}$. |
+| `res_1d` | Sum of the last seven consecutive residual-return bars, including the latest completed bar. |
+| `res_ema4` | Residual-return EMA with a four-observed-bar half-life; cross-sectionally z-scored and clipped at $\pm3$ ($E_{i,t}$). |
+| `ema_x_yield_change` | $E_{i,t}\Delta Y_t$: EMA interacted with the latest available change in the 10-year Treasury yield (bps). |
+| `ema_x_yield_vol` | $E_{i,t}V_t$: EMA interacted with the rolling standard deviation of the last 20 observed yield changes (bps). |
+
+Target $y_{i,t}$ sums the next seven residual-return bars. Yield data: FRED DGS10, lagged two federal business days. Historical release times, vintages and intraday bar availability remain unverified.
+
+```{python}
+display(Markdown(f"**Training:** {p['training_start']} to {p['training_end']}. **Walk-forward validation (2020–2024):** IC = {p['validation_mean_ic']:.6f}. **Test:** 2025, frozen coefficients, no refitting. Verified {len(forecast):,} forecasts against frozen coefficients (max error {max_error:.2e}); {len(df):,} matched rows, {df.date.nunique()} days."))
+```
+
+# 2. Information coefficient
+
+IC and Rank IC are Pearson and Spearman forecast–target correlations across stocks at each timestamp, averaged by day. HAC t tests a zero daily mean (Newey--West, five observed-day lags). ICIR = mean daily IC / SD $\times\sqrt{252}$; IC > 0 (%) is the share of positive-IC days.
+
+```{python}
+def ic_at(g):
+    if len(g) < MIN_CS or g.forecast.nunique() < 2 or g.ret.nunique() < 2:
+        return pd.Series({"ic": np.nan, "rank_ic": np.nan})
+    return pd.Series({"ic": g.forecast.corr(g.ret),
+                      "rank_ic": g.forecast.corr(g.ret, method="spearman")})
+
+ic = df.groupby(["ts", "date"], sort=True)[["forecast", "ret"]].apply(ic_at).dropna()
+if ic.empty:
+    raise ValueError("No valid cross-sectional ICs")
+daily = ic.groupby(level="date").mean().sort_index()
+sd = daily.ic.std(ddof=1)
+summary = pd.DataFrame({"IC": [daily.ic.mean()], "Rank IC": [daily.rank_ic.mean()],
+                        "HAC t(IC)": [nw_t(daily.ic)], "HAC t(rank)": [nw_t(daily.rank_ic)],
+                        "ICIR": [daily.ic.mean()/sd*np.sqrt(252) if sd > 0 else np.nan],
+                        "IC > 0 (%)": [100*daily.ic.gt(0).mean()]},
+                       index=pd.Index(["2025"], name="Test"))
+table(summary, 4)
+```
+
+```{python}
+#| fig-width: 7.2
+#| fig-height: 1.8
+#| out-width: "96%"
+fig, ax = plt.subplots(figsize=(7.2, 1.8))
+ax.plot(daily.index, daily.ic.cumsum(), label="Pearson IC", lw=1.2)
+ax.plot(daily.index, daily.rank_ic.cumsum(), label="Rank IC", lw=1.2)
+ax.axhline(0, color="k", lw=.5)
+ax.set(title="Cumulative daily IC", ylabel="Sum of IC")
+ax.legend(loc="best", fontsize=8); ax.grid(alpha=.2); fig.tight_layout(); plt.show()
+```
+
+```{=latex}
+\newpage
+```
+
+# 3. Forecast quintiles and tails
+
+Matched forecasts are ranked within each timestamp (Q1 lowest, Q5 highest; ties by ticker). Constant scores and groups below five stocks are excluded. Means are averaged by timestamp then day; P01/P05/P95/P99 are pooled target percentiles. Q5−Q1 is the top-minus-bottom spread. All returns are in bps.
+
+```{python}
+def quintiles(s):
+    if len(s) < 5 or s.nunique() < 2:
+        return pd.Series(np.nan, index=s.index)
+    return pd.qcut(s.rank(method="first"), 5, labels=False) + 1
+
+q = df.sort_values(KEYS)[KEYS + ["date", "forecast", "ret"]].copy()
+q["quintile"] = q.groupby("ts").forecast.transform(quintiles)
+q = q.dropna(subset=["quintile"])
+q_hour = q.groupby(["ts", "date", "quintile"]).ret.mean().unstack().reindex(columns=range(1,6)).dropna()*1e4
+q_daily = q_hour.groupby(level="date").mean()
+spread = q_daily[5] - q_daily[1]
+tails = q.groupby("quintile").ret.quantile([.01,.05,.95,.99]).unstack()*1e4
+tails.columns = ["P01", "P05", "P95", "P99"]
+quint = pd.concat([q_daily.mean().rename("Mean"), tails], axis=1)
+quint.index = pd.Index([f"Q{int(c)}" for c in quint.index], name="Bucket")
+table(quint, 2)
+display(Markdown(f"**Q5 − Q1:** {spread.mean():.3f} bps (HAC t = {nw_t(spread):.3f})."))
+```
+
+# 4. Pseudo positions and PnL
+
+Demean forecasts and divide by their absolute sum: zero net, unit gross (zero weights for constant signals). Average up to six overlapping one-day books per day. Forecasts alone define positions; matched-sample returns diagnose signal quality. Mean = average daily score; Sharpe-like = mean / SD $\times\sqrt{252}$; Hit = positive-day share; P05 = daily 5th percentile; Tail mean = mean at or below P05.
+
+```{python}
+def pseudo_weights(frame):
+    x = frame[KEYS + ["forecast"]].copy()
+    centered = x.forecast - x.groupby("ts").forecast.transform("mean")
+    gross = centered.abs().groupby(x.ts).transform("sum")
+    x["weight"] = centered.div(gross.where(gross > 0)).fillna(0.)
+    return x
+
+matched = add_time(pseudo_weights(df).merge(df[KEYS+["ret"]], on=KEYS, validate="one_to_one"))
+pnl = (matched.weight*matched.ret).groupby([matched.ts,matched.date]).sum().groupby(level="date").mean().sort_index()
+var = pnl.quantile(.05)
+sd = pnl.std(ddof=1)
+table(pd.DataFrame({"Mean (bps)": [1e4*pnl.mean()], "HAC t": [nw_t(pnl)],
+                    "Sharpe-like": [pnl.mean()/sd*np.sqrt(252) if sd > 0 else np.nan],
+                    "Hit (%)": [100*pnl.gt(0).mean()], "P05 (bps)": [1e4*var],
+                    "Tail mean (bps)": [1e4*pnl[pnl.le(var)].mean()]},
+                   index=pd.Index(["Matched"],name="Sample")), 3)
+
+# Coverage: form weights from ALL forecasts before looking at future targets.
+# Missing returns are not imputed and weights are not renormalized here.
+book = add_time(pseudo_weights(forecast).merge(
+    target_valid, on=KEYS, how="left", validate="one_to_one"))
+observed = book.ret.notna()
+abs_weight = book.weight.abs()
+total_gross = abs_weight.sum()
+covered_gross = abs_weight[observed].sum()
+weighted_coverage = covered_gross / total_gross if total_gross > 0 else np.nan
+
+coverage = pd.DataFrame({
+    "Metric": ["Forecast observations", "Matched observations",
+               "Forecast matching (%)", "Target coverage (%)",
+               "Weighted return coverage (%)"],
+    "Value": [f"{len(forecast):,}", f"{observed.sum():,}",
+              f"{100 * observed.mean():.2f}",
+              f"{100 * observed.sum() / len(target_valid):.2f}",
+              f"{100 * weighted_coverage:.2f}" if np.isfinite(weighted_coverage) else "NA"]
+}).set_index("Metric")
+coverage_display = coverage["Value"].rename(index={
+    "Forecast observations": "Forecast rows", "Matched observations": "Matched rows",
+    "Forecast matching (%)": "Forecast match (%)", "Target coverage (%)": "Target cover (%)",
+    "Weighted return coverage (%)": "Weight cover (%)"
+}).to_frame().T
+coverage_display.index = pd.Index(["2025"], name="Test")
+table(coverage_display, 2)
+display(Markdown("Weighted coverage is the share of absolute forecast-only weight with observed targets. "
+                 "Pseudo PnL uses matched observations; executable returns, missing-return handling and costs "
+                 "are evaluated by the team optimizer."))
+```
+
+```{python}
+#| fig-width: 7.2
+#| fig-height: 1.7
+#| out-width: "96%"
+fig, ax = plt.subplots(figsize=(7.2,1.7))
+ax.plot(pnl.index, pnl.cumsum()*1e4, lw=1.2)
+ax.axhline(0,color="k",lw=.5)
+ax.set(title="Cumulative matched-sample pseudo PnL (not a backtest)",ylabel="Additive bps")
+ax.grid(alpha=.2); fig.tight_layout(); plt.show()
+```
+
+**Limitations.** Scores exclude execution costs, financing and risk constraints; Sharpe-like is not net portfolio Sharpe. HAC is approximate. Compare common stock-time keys; do not retune the model or ensemble on 2025.

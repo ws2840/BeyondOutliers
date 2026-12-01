@@ -1,0 +1,205 @@
+{
+  "model": "M4_residual_rates",
+  "lambda": 1.0,
+  "fit_intercept": false,
+  "intercept": 0.0,
+  "scaling": "training RMS, no centering; coefficients in raw feature units",
+  "features": [
+    "res_1h",
+    "res_1d",
+    "res_ema4",
+    "ema_x_yield_change",
+    "ema_x_yield_vol"
+  ],
+  "params": {
+    "res_1h": -0.002240103208226972,
+    "res_1d": -0.002218690567759736,
+    "res_ema4": -3.454446438850402e-05,
+    "ema_x_yield_change": 9.171562386325307e-06,
+    "ema_x_yield_vol": -9.042824648506735e-06
+  },
+  "training_start": "2019-05-02",
+  "training_end": "2024-12-30",
+  "training_rows": 3742204,
+  "validation_mean_ic": 0.013701429819958437,
+  "macro_config": {
+    "baseline_config": {
+      "start": "2019-05-02",
+      "end": "2024-12-31",
+      "timing": "intraday",
+      "return_kind": "sum",
+      "market_source": "country"
+    },
+    "macro_config": {
+      "credit_series": "BAA10Y",
+      "rates_series": "DGS10",
+      "credit_definition": "Baa minus 10Y Treasury, change in bp (investment-grade proxy)",
+      "rates_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/DGS10.csv",
+      "credit_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/BAA10Y.csv",
+      "release_lag_business_days": 2,
+      "extra_month_lag": 0,
+      "vintage_verified": false,
+      "monthly_characteristics": "JKP eq_dur and debt_at, clipped monthly z-scores; availability not independently verified",
+      "baseline_config": {
+        "start": "2019-05-02",
+        "end": "2024-12-31",
+        "timing": "intraday",
+        "return_kind": "sum",
+        "market_source": "country"
+      },
+      "start": "2019-05-02",
+      "end": "2024-12-31",
+      "rows": 4066460
+    },
+    "conditional_config": {
+      "baseline_config": {
+        "start": "2019-05-02",
+        "end": "2024-12-31",
+        "timing": "intraday",
+        "return_kind": "sum",
+        "market_source": "country"
+      },
+      "macro_config": {
+        "credit_series": "BAA10Y",
+        "rates_series": "DGS10",
+        "credit_definition": "Baa minus 10Y Treasury, change in bp (investment-grade proxy)",
+        "rates_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/DGS10.csv",
+        "credit_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/BAA10Y.csv",
+        "release_lag_business_days": 2,
+        "extra_month_lag": 0,
+        "vintage_verified": false,
+        "monthly_characteristics": "JKP eq_dur and debt_at, clipped monthly z-scores; availability not independently verified",
+        "baseline_config": {
+          "start": "2019-05-02",
+          "end": "2024-12-31",
+          "timing": "intraday",
+          "return_kind": "sum",
+          "market_source": "country"
+        },
+        "start": "2019-05-02",
+        "end": "2024-12-31",
+        "rows": 4066460
+      },
+      "features": [
+        "yield_x_stock_1h",
+        "yield_x_stock_1d",
+        "yield_vol_x_stock_1d",
+        "credit_x_stock_1h",
+        "credit_x_stock_1d",
+        "credit_level_x_relative",
+        "res_ema4"
+      ],
+      "yield_vol_window_observations": 20,
+      "credit_level_units": "bp",
+      "ema_halflife_bars": 4,
+      "ema_half_day_after_hours_excluded": true,
+      "vintage_verified": false,
+      "rows": 4066460,
+      "end": "2024-12-31"
+    },
+    "features": [
+      "res_1h",
+      "res_1d",
+      "res_ema4",
+      "ema_x_yield_change",
+      "ema_x_yield_vol",
+      "ema_x_credit_change",
+      "ema_x_credit_level"
+    ],
+    "residual_1d_convention": "sum of 7 consecutive historical bars",
+    "ema_source": "08 res_ema4, unchanged",
+    "rows": 4066460,
+    "end": "2024-12-31",
+    "vintage_verified": false
+  },
+  "feature_config": {
+    "baseline_config": {
+      "start": "2019-05-02",
+      "end": "2024-12-31",
+      "timing": "intraday",
+      "return_kind": "sum",
+      "market_source": "country"
+    },
+    "macro_config": {
+      "credit_series": "BAA10Y",
+      "rates_series": "DGS10",
+      "credit_definition": "Baa minus 10Y Treasury, change in bp (investment-grade proxy)",
+      "rates_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/DGS10.csv",
+      "credit_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/BAA10Y.csv",
+      "release_lag_business_days": 2,
+      "extra_month_lag": 0,
+      "vintage_verified": false,
+      "monthly_characteristics": "JKP eq_dur and debt_at, clipped monthly z-scores; availability not independently verified",
+      "baseline_config": {
+        "start": "2019-05-02",
+        "end": "2024-12-31",
+        "timing": "intraday",
+        "return_kind": "sum",
+        "market_source": "country"
+      },
+      "start": "2019-05-02",
+      "end": "2024-12-31",
+      "rows": 4066460
+    },
+    "conditional_config": {
+      "baseline_config": {
+        "start": "2019-05-02",
+        "end": "2024-12-31",
+        "timing": "intraday",
+        "return_kind": "sum",
+        "market_source": "country"
+      },
+      "macro_config": {
+        "credit_series": "BAA10Y",
+        "rates_series": "DGS10",
+        "credit_definition": "Baa minus 10Y Treasury, change in bp (investment-grade proxy)",
+        "rates_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/DGS10.csv",
+        "credit_csv": "/Users/admin/saf/BeyondOutliers/research_local/raw_data/BAA10Y.csv",
+        "release_lag_business_days": 2,
+        "extra_month_lag": 0,
+        "vintage_verified": false,
+        "monthly_characteristics": "JKP eq_dur and debt_at, clipped monthly z-scores; availability not independently verified",
+        "baseline_config": {
+          "start": "2019-05-02",
+          "end": "2024-12-31",
+          "timing": "intraday",
+          "return_kind": "sum",
+          "market_source": "country"
+        },
+        "start": "2019-05-02",
+        "end": "2024-12-31",
+        "rows": 4066460
+      },
+      "features": [
+        "yield_x_stock_1h",
+        "yield_x_stock_1d",
+        "yield_vol_x_stock_1d",
+        "credit_x_stock_1h",
+        "credit_x_stock_1d",
+        "credit_level_x_relative",
+        "res_ema4"
+      ],
+      "yield_vol_window_observations": 20,
+      "credit_level_units": "bp",
+      "ema_halflife_bars": 4,
+      "ema_half_day_after_hours_excluded": true,
+      "vintage_verified": false,
+      "rows": 4066460,
+      "end": "2024-12-31"
+    },
+    "features": [
+      "res_1h",
+      "res_1d",
+      "res_ema4",
+      "ema_x_yield_change",
+      "ema_x_yield_vol",
+      "ema_x_credit_change",
+      "ema_x_credit_level"
+    ],
+    "residual_1d_convention": "sum of 7 consecutive historical bars",
+    "ema_source": "08 res_ema4, unchanged",
+    "rows": 4066460,
+    "end": "2024-12-31",
+    "vintage_verified": false
+  }
+}
