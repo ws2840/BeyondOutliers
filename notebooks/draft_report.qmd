@@ -151,7 +151,51 @@ $\rho$ & IC & Forecast & Book & Turnover & P\&L before & Spread & P\&L after & S
 
 # Alpha model
 
-<!-- Left blank on purpose: to be written by the team. -->
+\vspace{-0.5em}
+Four candidate models forecast the same target, the residual return over the next trading day, at each decision
+time. Each member chose features and model class independently, and all selection and fitting use only the
+development period. Table \ref{tab:alpha} compares them by walk-forward validation: every year from 2020 to 2024 is
+predicted with parameters fitted on earlier years only.
+
+**Chihuahuan Raven** bets on short-term reversal of residual returns: a pooled OLS on a 4-hour exponential average
+of hourly residuals. **Racoon** adds to the same reversal features their interaction with changes and volatility
+of the 10-year Treasury yield, fitted by ridge regression. **Finch** averages five separately built views with
+equal weights: quote anchoring, price pressure, the recent price path, order-book imbalance and fundamental
+quality. **Selkirk** was built to complement Raven with information Raven does not use: abnormal volume, spread
+shocks, low idiosyncratic volatility, residual momentum and monthly quality and profitability characteristics,
+combined with weights proportional to each feature's training rank IC.
+
+\begin{table}[h]
+\vspace{-0.7em}
+\caption{Alpha models, development period. IC, rank IC: walk-forward validation 2020--2024, mean of daily
+Pearson and Spearman correlations with the target (Newey--West t in parentheses). Corr.: mean cross-sectional
+correlation with Raven's forecast. Persistence: rank correlation of a forecast with itself one trading day
+later. Turnover: change in a unit-gross long-short book between consecutive decision times.}
+\label{tab:alpha}
+\centering\small
+\begin{tabular}{llrrrrr}
+\toprule
+Model & Idea & IC & Rank IC & Corr. & Persistence & Turnover \\
+\midrule
+Raven & residual reversal & 0.0151 (4.6) & 0.0198 (6.2) & 1.00 & 0.28 & 0.43 \\
+Racoon & reversal $\times$ rates & 0.0137 & -- & -- & -- & -- \\
+Finch & five-view average & 0.0138 (5.2) & 0.0176 (6.4) & 0.72 & 0.48 & 0.53 \\
+Selkirk & liquidity, low risk, quality & 0.0050 (3.2) & 0.0111 (7.3) & 0.03 & 0.85 & 0.19 \\
+\midrule
+Raven + Selkirk & joint OLS & 0.0150 (4.8) & 0.0219 (7.2) & & & \\
+\bottomrule
+\end{tabular}
+\vspace{-0.9em}
+\end{table}
+
+Three findings stand out. First, the price-based models overlap heavily: Racoon is built on Raven's features and
+Finch's forecast has a correlation of 0.72 with Raven's, so their skill is largely the same short-term reversal.
+Second, Selkirk is nearly uncorrelated with Raven (0.03). Combining the two raises the rank IC by 0.0020 (t = 3.8)
+over Raven alone, but not the Pearson IC: Selkirk ranks stocks well, while the Pearson IC is driven by the most
+volatile stocks, where reversal does the work. Third, the models differ most in persistence. Raven's ranking keeps
+a correlation of only 0.28 with itself one day later, against 0.85 for Selkirk, whose monthly characteristics move
+slowly. Given Section 4, where fast-changing forecasts lose more to spread than they earn, persistence matters as
+much as IC when choosing what enters the portfolio.
 
 # Findings and next steps
 
