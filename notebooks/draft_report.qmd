@@ -1,0 +1,189 @@
+---
+title: "BeyondOutliers: Hourly US Equity Portfolio (Draft Report)"
+author: "Fred Chen, Xinye Xie, Qingyang Wang, Jiao Xu, Weikun Zhang, Wen Sheng"
+format:
+  pdf:
+    documentclass: article
+    pdf-engine: pdflatex
+    number-sections: true
+    colorlinks: false
+    keep-tex: false
+    include-in-header:
+      text: |
+        \usepackage[preprint]{neurips_2025}
+        \usepackage{booktabs}
+        \usepackage{enumitem}
+        \setlist{nosep,leftmargin=1.2em}
+        \AtBeginDocument{\setlength{\parskip}{3pt}}  % a little tighter than the NeurIPS default (5.5pt)
+        % compact title block: title and authors on two lines, no rules, little white space
+        \makeatletter
+        \renewcommand{\@notice}{}  % removes the "Preprint." footer on page 1 (delete this line to get it back)
+        \renewcommand{\@maketitle}{\vbox{\hsize\textwidth\linewidth\hsize\centering
+          {\Large\bfseries \@title\par}\vskip 0.35em {\small \@author\par}\vskip 0.2em}}
+        \makeatother
+---
+
+<!--
+How to build:  quarto render draft_report.qmd      (needs neurips_2025.sty in the same folder)
+The earlier, more detailed version of this text is kept as draft_report_detailed_v1.qmd.
+-->
+
+\vspace{-0.55em}
+**Summary.** This report describes the infrastructure our team has built for trading S&P 500 stocks at an hourly
+frequency: the data pipeline, a risk model, a model of spread cost, and an optimizer with its accounting. The risk
+model forecasts volatility with little bias. The optimizer, however, trades far too much when the forecast it is
+given changes quickly, and the resulting spread cost outweighs the profit. Controlling turnover is therefore our
+most important remaining task.
+
+# Data and pipeline
+
+\vspace{-0.5em}
+Our universe consists of the members of the S&P 500 on each date. Because a stock that is about to leave the index
+often behaves unusually, we remove each stock one year before its membership ends, which leaves about 483 stocks at
+a typical moment. Prices come from hourly Nasdaq bars supplied by Databento, beginning in May 2018 and adjusted for
+splits and dividends. Each trading day contains seven bars, the first of which also absorbs the overnight move.
+Company characteristics, such as profitability and leverage, come from the monthly dataset of Jensen et al. (2023),
+and sector membership comes from Compustat.
+
+Two principles govern the pipeline. The first is that no computation may use information that was unavailable at
+the time. To enforce this, we keep two separate return series: one that ends at the decision time, which a model is
+allowed to see, and one that begins at the decision time, which measures what a decision actually earns. The second
+principle is that the final year must remain untouched. The first year of data initializes the risk model, the
+period from May 2019 through 2024 is used for development, and 2025 is reserved for the final test. Decisions are
+made six times a day, on the hour from 10:00 to 15:00.
+
+# Risk model
+
+\vspace{-0.5em}
+The risk model serves two purposes: it defines the return that our forecasts try to predict, and it tells the
+optimizer how risky a portfolio is. We follow the Barra USE4 methodology (Menchero et al., 2011), adapted to hourly
+data. Each stock is described by its exposure to a set of common factors: style factors such as beta, momentum,
+size and value, together with sector factors and a market factor. The style exposures are built from the monthly
+characteristics of the preceding month-end.
+
+In every hourly bar we regress stock returns on these exposures, weighting larger companies more heavily. The
+regression separates each return into a part explained by the factors and a residual that is specific to the
+stock. The residual matters most to us, because the quantity our forecasts aim to predict is the residual return
+over the following trading day; its standard deviation is about 149 basis points. Predicting the residual rather
+than the raw return means that a forecast is rewarded for knowledge of the individual company, not for a bet on
+the market or a sector.
+
+The same regressions yield a history of factor returns, from which we estimate the covariance matrix used by the
+optimizer. The matrix is re-estimated every day from past data alone, giving greater weight to recent observations,
+and it includes the adjustments that USE4 recommends for estimation error and for changes in the overall level of
+volatility.
+
+Table \ref{tab:risk} shows how well the model performs. The factors explain roughly half of the variance of hourly
+returns. A more demanding test is the bias statistic, which divides realized returns by the volatility predicted
+beforehand; a value of one indicates an accurate forecast. For stock-specific risk the statistic lies between 0.98
+and 1.06 in every year, and for randomly constructed long-short portfolios between 0.84 and 1.02. It is less
+stable for the equal-weighted market portfolio, which suggests that our estimate of market volatility adjusts too
+slowly when conditions change.
+
+\begin{table}[h]
+\vspace{-0.7em}
+\caption{Risk model and spread cost by year. $R^2 = 1 - \sum u^2 / \sum r^2$ over hourly bars. The random book is
+one dollar-neutral book per day. 2019 starts on 2019-05-02.}
+\label{tab:risk}
+\centering\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+ & 2019 & 2020 & 2021 & 2022 & 2023 & 2024 & 2025 \\
+\midrule
+$R^2$ of the factors (hourly) & 0.43 & 0.63 & 0.49 & 0.61 & 0.44 & 0.37 & 0.48 \\
+Bias, specific risk & 0.99 & 1.02 & 0.98 & 1.00 & 1.00 & 1.06 & 1.00 \\
+Bias, equal-weighted universe & 0.96 & 1.17 & 0.74 & 1.04 & 0.82 & 0.85 & 0.98 \\
+Bias, random long-short book & 0.95 & 0.84 & 1.01 & 0.93 & 0.86 & 1.02 & 0.95 \\
+Median half spread (bps of mid) & 2.12 & 3.11 & 2.55 & 2.88 & 2.30 & 2.53 & 3.19 \\
+\bottomrule
+\end{tabular}
+\vspace{-0.9em}
+\end{table}
+
+# Spread cost
+
+\vspace{-0.5em}
+Every trade pays half of the bid-ask spread. To measure this cost realistically, we record the best bid and offer
+on Nasdaq for every stock in the exact minute of each decision. The half spread is small in absolute terms, with a
+median of 2.7 basis points of the price, but two features make it important. First, it varies widely: a quarter of
+all observations exceed 4.6 basis points, and one in twenty exceeds 10. Second, it depends on the time of day,
+falling from about 4.9 basis points at 10:00 to 2.1 at 15:00, so that trading in the morning costs more than twice
+as much as trading in the afternoon. Since our quotes come from a single exchange, they probably overstate the
+spread available across all venues.
+
+# Optimizer and accountant
+
+\vspace{-0.5em}
+At each decision time the optimizer chooses dollar holdings $h$ to maximize the objective of Grinold and Kahn
+(2000),
+$$
+f^\top h \;-\; \lambda\, h^\top \Sigma h \;-\; \kappa\, a^\top |h - h_0| \qquad \text{subject to } \|h\|_1 \le \$200\text{M},
+$$
+where $f$ is the forecast, $\Sigma$ the covariance matrix, $a$ the half spread and $h_0$ the current holdings. The
+three terms reward expected return, penalize risk and penalize the cost of trading; we currently set $\lambda =
+5.7\times 10^{-7}$ and $\kappa = 1$, with capital of \$100M. An accountant then executes the trades in round
+lots, deducts the spread, and records profit, cost, turnover and predicted risk for each day.
+
+To evaluate the optimizer independently of any particular alpha model, we supplied it with artificial forecasts
+whose skill we control. Each one mixes the realized return with random noise, in a proportion that fixes its
+information coefficient (IC), the correlation between forecast and outcome; an IC of one is perfect foresight. Table \ref{tab:skill} reports the results for 2024.
+
+\begin{table}[h]
+\vspace{-0.7em}
+\caption{Optimizer test with forecasts of known skill, 2024, in \$M. IC: realized forecast-target correlation.
+Book, turnover: daily averages. P\&L, spread cost: year totals. Risk: daily std of P\&L.}
+\label{tab:skill}
+\centering\small
+\begin{tabular}{rrrrrrrrrrr}
+\toprule
+$\rho$ & IC & Forecast & Book & Turnover & P\&L before & Spread & P\&L after & Sharpe & Predicted & Realized \\
+ & & size (bps) & & per day & costs & cost & costs & & risk & risk \\
+\midrule
+0.01 & 0.011 & 1.4 & 115 & 105 & 4.1 & 5.9 & $-1.8$ & $-1.1$ & 0.09 & 0.10 \\
+0.02 & 0.016 & 2.8 & 200 & 435 & 18.9 & 34.6 & $-15.7$ & $-4.6$ & 0.19 & 0.21 \\
+0.05 & 0.046 & 7.0 & 200 & 869 & 62.4 & 104.5 & $-42.1$ & $-7.5$ & 0.32 & 0.37 \\
+0.10 & 0.092 & 14.0 & 200 & 1,037 & 144.2 & 156.3 & $-12.1$ & $-1.4$ & 0.47 & 0.54 \\
+1 (oracle) & 1.000 & 133.5 & 200 & 382 & 4,859 & 106.7 & 4,752 & 8.6 & 2.31 & 14.02 \\
+\bottomrule
+\end{tabular}
+\vspace{-0.9em}
+\end{table}
+
+# Alpha model
+
+<!-- Left blank on purpose: to be written by the team. -->
+
+# Findings and next steps
+
+\vspace{-0.5em}
+The experiment supports three conclusions. First, the components work together as intended. Profit before costs
+rises steadily with the skill of the forecast, from \$4M at an IC of 0.01 to \$144M at an IC of 0.1, and perfect
+foresight is enormously profitable. Second, the risk model is slightly optimistic about portfolios
+that the optimizer itself constructs: their realized risk exceeds the prediction by 9 to 16 percent, although the
+same model is nearly unbiased for random portfolios. This is a familiar consequence of optimization, which favors
+the positions whose risk happens to be underestimated.
+
+The third conclusion is the most consequential. In every row except perfect foresight, spread cost is larger than
+the profit before costs. The reason lies in how the objective treats time. It compares a forecast of the next
+day's return with the cost of a single trade, as though every position would be held for a full day. Our
+artificial forecasts are redrawn every hour, so the optimizer replaces its positions almost as soon as it has
+opened them, trading up to \$1 billion a day on a book of \$200M. Admittedly this is the least favorable case,
+since a genuine signal persists for longer than an hour. Even so, it demonstrates that the present cost setting is
+too lenient for hourly trading, and that a forecast must be judged by its profit after costs and not by its
+correlation with returns alone.
+
+These results determine our next steps. We will first calibrate the cost penalty on the development period and
+repeat the experiment with forecasts that persist. We also intend to limit the size of individual positions, which
+are currently unconstrained, and to correct the risk forecast for optimized portfolios. On the alpha side, several
+candidate models are under development, and we will use a ladder to select which model's forecast enters the
+portfolio. Only when these choices are fixed will the 2025 test be run.
+
+# References {.unnumbered}
+
+\small
+
+R. Grinold and R. Kahn. *Active Portfolio Management*, 2nd ed. McGraw-Hill, 2000.
+
+T. Jensen, B. Kelly, and L. Pedersen. Is there a replication crisis in finance? *Journal of Finance*, 78(5), 2023.
+
+J. Menchero, D. Orr, and J. Wang. The Barra US Equity Model (USE4): Methodology Notes. MSCI, 2011.
