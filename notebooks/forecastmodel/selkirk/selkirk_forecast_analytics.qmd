@@ -1,0 +1,352 @@
+---
+title: "Forecast Analytics: Selkirk"
+subtitle: "BeyondOutliers | 1-day forward residual return forecast, 2025 test period"
+author: "Jiao Xu (jx2687)"
+date: today
+format:
+  pdf:
+    documentclass: article
+    fontsize: 11pt
+    papersize: letter
+    geometry: margin=0.95in
+    toc: false
+    number-sections: false
+    include-in-header:
+      text: \usepackage{needspace}
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+import io
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown, display
+
+ROOT = Path.cwd().parents[2]
+sys.path.append(str(ROOT / "Python"))
+from forecasts.MODEL_selkirk.selkirk_feature_gen import FEATURES, load_features
+from forecasts.MODEL_selkirk.selkirk_fit import fit
+from forecasts.MODEL_selkirk.selkirk_forecast_gen import PARAMS
+
+TEST_START = pd.Timestamp("2025-01-01", tz="US/Eastern")
+NW_LAGS = 5
+
+
+def table(df, digits=3):
+    """Show a DataFrame as a markdown table."""
+    df = df.reset_index()
+    cells = [[f"{v:,.{digits}f}" if isinstance(v, (float, np.floating)) else str(v) for v in row]
+             for row in df.astype(object).to_numpy()]
+    lines = ["| " + " | ".join(map(str, df.columns)) + " |", "|" + "---:|" * len(df.columns)]
+    display(Markdown("\n".join(lines + ["| " + " | ".join(row) + " |" for row in cells])))
+
+
+def nw_t(s, lags=NW_LAGS):
+    """Newey-West t-stat of the mean of a daily series."""
+    e = s.dropna().to_numpy(float)
+    d = e - e.mean()
+    n = len(e)
+    lrv = d @ d / n + 2 * sum((1 - k / (lags + 1)) * (d[k:] @ d[:-k]) / n for k in range(1, lags + 1))
+    return e.mean() / np.sqrt(lrv / n)
+
+
+forecast = pd.read_parquet(ROOT / "data" / "forecasts" / "selkirk" / "forecast.parquet")
+raven = pd.read_parquet(ROOT / "data" / "forecasts" / "chihuahuan_raven" / "forecast.parquet")
+target = pd.read_parquet(ROOT / "data" / "target" / "1h_bar.parquet")
+feature = load_features()
+raven_feature = pd.read_parquet(ROOT / "data" / "forecasts" / "chihuahuan_raven" / "feature1.parquet")
+df = (forecast[forecast.index >= TEST_START].reset_index().rename(columns={"symbol": "ticker"})
+      .merge(target.reset_index(), on=["ts", "ticker"], how="inner")
+      .merge(feature[feature.index >= TEST_START].reset_index()[["ts", "ticker", *FEATURES]], on=["ts", "ticker"])
+      .merge(raven[raven.index >= TEST_START].reset_index()
+             .rename(columns={"symbol": "ticker", "forecast": "raven"}), on=["ts", "ticker"])
+      .merge(raven_feature[raven_feature.index >= TEST_START].reset_index(), on=["ts", "ticker"]))
+df["date"] = df["ts"].dt.tz_localize(None).dt.normalize()
+df["hour"] = df["ts"].dt.hour
+```
+
+# 1. Model and data
+
+**Why this model.** The team's first model, Chihuahuan Raven, is a short-term reversal of hourly residual returns.
+Its feature is almost the same signal as other price-reversal ideas: on the train period the 1-day residual reversal
+has a cross-sectional correlation of 0.89 with it. Selkirk is built to be **complementary**: it predicts the same
+target, the 1-day forward residual return $y_{i,t}$ (`data/target/1h_bar.parquet`), from information Raven does not
+use, so the two forecasts can be combined.
+
+**Features** (`selkirk_feature_gen.py`), all z-scored across stocks at decision time $t$ and clipped at $\pm 3$:
+
+| group | feature | definition (higher = higher expected residual return) |
+|---|---|---|
+| intraday liquidity | `abn_vol` | log of last day's volume over its 20-day average |
+| | `spread_shock` | minus log of last day's relative spread over its 20-day average |
+| | `clv_orth` | minus close location in the day's range, net of Raven's feature |
+| volatility, trend | `ivol_20d` | minus the 20-day volatility of hourly residual returns |
+| | `resmom_12_1` | residual momentum, 12 to 1 months, volatility-scaled |
+| monthly JKP | `ivol_ff3_21d` | minus idiosyncratic volatility vs. FF3 (low risk) |
+| | `qmj`, `qmj_growth` | quality minus junk: composite and growth (quality) |
+| | `ebit_bev`, `ni_be` | EBIT to book enterprise value, ROE (profitability) |
+| | `prc_highprc_252d` | price over its 52-week high |
+
+Intraday features use only bars with label $\le t$. Monthly JKP characteristics come from the month-end strictly
+before the bar's date (`data/beta/<month-end>.parquet`), and JKP already lags accounting data. The JKP features were
+picked from a screen of all 153 JKP characteristics on the train period (rank IC vs. the target, Newey-West t > 2,
+positive in most years, and a theme outside the risk model's styles).
+
+**Combination** (`selkirk_fit.py`). A pooled OLS on all eleven features was tried first: the fat-tailed target made
+its coefficients unstable (some changed sign between years) and its walk-forward IC was below 0.002. Selkirk instead
+weights each feature by its mean train rank IC, and one no-intercept OLS puts the composite in return units:
+$\hat y_{i,t} = \text{scale} \times \sum_k w_k z_{k,i,t}$.
+
+```{python}
+with redirect_stdout(io.StringIO()):  # keep the fit's console printout out of the PDF
+    feature_table, validation, params = fit()
+assert np.allclose(pd.Series(params["weights"]), pd.Series(PARAMS["weights"])[list(params["weights"])])
+assert np.isclose(params["scale"], PARAMS["scale"])          # PARAMS in selkirk_forecast_gen.py match the fit
+ft = feature_table.assign(weight=pd.Series(PARAMS["weights"]))
+ft.index.name = "feature"
+table(ft, 4)
+```
+
+The table above is the train period (2019-05-02 to 2024-12-31): each feature's mean daily rank IC with Newey-West
+t-stat, the number of train years (of 6) with a positive IC, its cross-sectional correlation with Raven's feature, and
+its weight. Every feature predicts in the expected direction and none is correlated with Raven (all $|\rho| < 0.02$
+except `clv_orth`, $-0.12$). Scale: `{python} f"{1e4 * PARAMS['scale']:.2f}"` bps of 1-day residual return per unit of
+composite. Every number after the next table is out of sample, on the 2025 test period.
+
+```{python}
+v = validation.copy()
+table(v, 4)
+```
+
+The table above is the walk-forward validation on the train period: each year 2020--2024 is predicted with weights
+and scale from earlier years only. "raven + selkirk" uses joint OLS weights on Raven's feature and Selkirk's composite,
+also from earlier years. The forecasts are nearly uncorrelated (mean cross-sectional correlation
+`{python} f"{validation.attrs['corr']:.3f}"`). Adding Selkirk raises Raven's **rank IC** significantly, but not its
+Pearson IC: Selkirk ranks stocks well, while the Pearson IC is driven by the most volatile stocks, where Raven's
+reversal does the work. Scaling Selkirk by each stock's volatility was tried and made the ensemble worse.
+
+```{python}
+coverage = pd.DataFrame({"rows": [f"{len(df):,}"], "days": [df["date"].nunique()], "tickers": [df["ticker"].nunique()],
+                         "first": [df["date"].min().date()], "last": [df["date"].max().date()]}, index=["test"])
+coverage.index.name = "period"
+table(coverage)
+```
+
+# 2. Information coefficient
+
+IC is the cross-sectional correlation between forecast and target at each decision time: Pearson (IC) and Spearman
+(rank IC). Each day's IC is the average over its six decision times; t-stats use the daily series with Newey-West
+errors (`{python} NW_LAGS` lags), since a day's targets overlap. ICIR is the annualized mean / std of daily IC.
+
+```{python}
+def ic_at(g):
+    return pd.Series({"ic": g["forecast"].corr(g["ret"]), "rank_ic": g["forecast"].corr(g["ret"], method="spearman")})
+
+
+ic = df.groupby(["ts", "date", "hour"])[["forecast", "ret"]].apply(ic_at).reset_index()
+daily_ic = ic.groupby("date")[["ic", "rank_ic"]].mean()
+
+
+def ic_summary(d):
+    return pd.Series({"days": len(d), "IC": d["ic"].mean(), "t(IC)": nw_t(d["ic"]),
+                      "rank IC": d["rank_ic"].mean(), "t(rank IC)": nw_t(d["rank_ic"]),
+                      "ICIR": d["ic"].mean() / d["ic"].std() * np.sqrt(252), "IC > 0 (%)": 100 * (d["ic"] > 0).mean()})
+
+
+summary = ic_summary(daily_ic).to_frame("2025").T
+summary["days"] = summary["days"].astype(int)
+summary.index.name = "period"
+table(summary, 4)
+```
+
+```{python}
+by_quarter = daily_ic.groupby(daily_ic.index.to_period("Q")).apply(ic_summary)
+by_quarter["days"] = by_quarter["days"].astype(int)
+by_quarter.index = by_quarter.index.astype(str)
+by_quarter.index.name = "quarter"
+table(by_quarter, 4)
+```
+
+```{python}
+by_hour = ic.groupby("hour")[["ic", "rank_ic"]].agg(["mean", lambda s: s.mean() / s.std() * np.sqrt(len(s))])
+by_hour.columns = ["IC", "t(IC, iid)", "rank IC", "t(rank IC, iid)"]
+by_hour.index = [f"{h}:00" for h in by_hour.index]
+by_hour.index.name = "decision"
+table(by_hour, 4)
+```
+
+By decision hour, each hour's daily targets do not overlap, so the iid t-stat applies.
+
+```{python}
+rows = {}
+day_of_ts = df.groupby("ts")["date"].first()
+for name in FEATURES:
+    feature_ic = df.groupby("ts")[[name, "ret"]].apply(lambda g: g[name].corr(g["ret"], method="spearman"))
+    daily = feature_ic.groupby(day_of_ts).mean()
+    rows[name] = {"rank IC": daily.mean(), "t": nw_t(daily), "IC > 0 (%)": 100 * (daily > 0).mean()}
+feature_test = pd.DataFrame(rows).T
+feature_test.index.name = "feature"
+table(feature_test, 4)
+```
+
+The table above gives each feature's own 2025 rank IC (all features are signed so that positive = predicts in the
+direction the model uses it), with Newey-West t-stats.
+
+```{python}
+#| fig-height: 3.2
+fig, ax = plt.subplots(figsize=(9, 3.2))
+ax.plot(daily_ic.index, daily_ic["ic"].cumsum(), color="#1f6f99", lw=1.2, label="IC")
+ax.plot(daily_ic.index, daily_ic["rank_ic"].cumsum(), color="#c0392b", lw=1.2, label="rank IC")
+ax.axhline(0, color="k", lw=0.5)
+ax.set(title="Cumulative daily IC, 2025", ylabel="sum of daily IC")
+ax.legend()
+ax.grid(ls="--", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+# 3. Forecast quintiles
+
+At each decision time, stocks are sorted into forecast quintiles (Q1 = lowest forecast). The table reports the mean
+1-day target in bps. Q5 $-$ Q1 is averaged by day; its t-stat uses Newey-West errors.
+
+```{python}
+df["quintile"] = df.groupby("ts")["forecast"].transform(lambda s: pd.qcut(s.rank(method="first"), 5, labels=False) + 1)
+q_daily = (df.groupby(["ts", "date", "quintile"])["ret"].mean().unstack("quintile") * 1e4).groupby("date").mean()
+spread = q_daily[5] - q_daily[1]
+quint = pd.concat([q_daily.mean().rename(lambda q: f"Q{q}"),
+                   pd.Series({"Q5-Q1": spread.mean(), "t(Q5-Q1)": nw_t(spread)})]).to_frame("2025 (bps)").T
+quint.index.name = "period"
+table(quint, 2)
+```
+
+```{python}
+tails = df.groupby("quintile")["ret"].quantile([0.01, 0.05, 0.95, 0.99]).unstack() * 1e4
+tails.columns = [f"p{int(round(100 * c)):02d} (bps)" for c in tails.columns]
+tails.index = [f"Q{int(q)}" for q in tails.index]
+tails.index.name = "quintile"
+table(tails, 1)
+```
+
+The table above gives the tails of the 1-day target in each quintile. Unlike a reversal signal, Selkirk's top
+quintile leans toward low-volatility, high-quality stocks, so its tails are narrower than Q1's.
+
+# 4. Pseudo positions and PnL
+
+At each decision time the forecast is demeaned across stocks and scaled to unit gross exposure (0.5 long, 0.5 short),
+then held for one day. The daily PnL averages the six decision-time books. This is a signal diagnostic, without
+trading costs, risk model or constraints.
+
+```{python}
+def pseudo_pnl(col):
+    centered = df[col] - df.groupby("ts")[col].transform("mean")
+    weight = centered / centered.abs().groupby(df["ts"]).transform("sum")
+    pnl = (weight * df["ret"]).groupby([df["ts"], df["date"]]).sum().groupby(level="date").mean()
+    turnover = weight.groupby(df["ticker"]).diff().abs().groupby(df["ts"]).sum().mean()
+    return pnl, turnover
+
+
+pnl, turnover = pseudo_pnl("forecast")
+var05 = pnl.quantile(0.05)
+pnl_table = pd.DataFrame({"days": [len(pnl)], "mean (bps)": [1e4 * pnl.mean()], "t": [nw_t(pnl)],
+                          "Sharpe (ann.)": [pnl.mean() / pnl.std() * np.sqrt(252)], "hit rate (%)": [100 * (pnl > 0).mean()],
+                          "5% VaR (bps)": [1e4 * var05], "5% CVaR (bps)": [1e4 * pnl[pnl <= var05].mean()],
+                          "turnover per decision": [turnover]}, index=["2025"])
+pnl_table.index.name = "period"
+table(pnl_table, 2)
+```
+
+Turnover is the mean sum of absolute weight changes between consecutive decision times of the same book, a rough
+guide to trading costs; the simulator applies the half spread in `data/spread/1h_bar.parquet`.
+
+```{python}
+#| fig-height: 3.2
+fig, ax = plt.subplots(figsize=(9, 3.2))
+ax.plot(pnl.index, 1e4 * pnl.cumsum(), color="#1f6f99", lw=1.2)
+ax.axhline(0, color="k", lw=0.5)
+ax.set(title="Cumulative pseudo PnL, unit gross, 2025 (additive bps; not a backtest)", ylabel="bps")
+ax.grid(ls="--", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+# 5. Complement to Chihuahuan Raven
+
+The ensemble below uses joint OLS weights on Raven's feature and Selkirk's composite fit on the whole train period
+(no 2025 data), and is compared with Raven alone on the 2025 test period.
+
+```{python}
+joint = validation.attrs["joint"]
+composite = df[FEATURES].to_numpy(float) @ pd.Series(PARAMS["weights"])[FEATURES].to_numpy()
+df["ensemble"] = joint["raven feature"] * df["res_1h_ema4h"] + joint["selkirk composite"] * composite
+rows = {}
+for col in ["raven", "forecast", "ensemble"]:
+    g = df.groupby("ts")
+    pear = g[[col, "ret"]].apply(lambda h: h[col].corr(h["ret"])).groupby(day_of_ts).mean()
+    rank = g[[col, "ret"]].apply(lambda h: h[col].corr(h["ret"], method="spearman")).groupby(day_of_ts).mean()
+    rows[col] = {"IC": pear.mean(), "t(IC)": nw_t(pear), "rank IC": rank.mean(), "t(rank IC)": nw_t(rank),
+                 "pnl": pseudo_pnl(col)[0]}
+corr = df.groupby("ts")[["raven", "forecast"]].apply(lambda h: h["raven"].corr(h["forecast"])).mean()
+ens = pd.DataFrame({k: {m: v for m, v in r.items() if m != "pnl"} for k, r in rows.items()}).T
+for k, r in rows.items():
+    ens.loc[k, "Sharpe (ann.)"] = r["pnl"].mean() / r["pnl"].std() * np.sqrt(252)
+ens.index = ["Raven", "Selkirk", "Raven + Selkirk"]
+ens.index.name = "2025"
+table(ens, 4)
+gain_rank = (df.groupby("ts")[["ensemble", "ret"]].apply(lambda h: h["ensemble"].corr(h["ret"], method="spearman"))
+             - df.groupby("ts")[["raven", "ret"]].apply(lambda h: h["raven"].corr(h["ret"], method="spearman"))
+             ).groupby(day_of_ts).mean()
+display(Markdown(f"Correlation of the Raven and Selkirk forecasts in 2025: **{corr:.3f}**. Rank IC gain of the "
+                 f"ensemble over Raven: {gain_rank.mean():.4f} (t = {nw_t(gain_rank):.2f}). Joint weights: "
+                 f"{1e4 * joint['raven feature']:.2f} bps per sd of Raven's feature, "
+                 f"{1e4 * joint['selkirk composite']:.2f} bps per unit of Selkirk's composite."))
+```
+
+```{python}
+#| fig-height: 3.2
+fig, ax = plt.subplots(figsize=(9, 3.2))
+for col, label, color in [("raven", "Raven", "#7f8c8d"), ("forecast", "Selkirk", "#1f6f99"),
+                          ("ensemble", "Raven + Selkirk", "#c0392b")]:
+    ax.plot(rows[col]["pnl"].index, 1e4 * rows[col]["pnl"].cumsum(), lw=1.2, label=label, color=color)
+ax.axhline(0, color="k", lw=0.5)
+ax.set(title="Cumulative pseudo PnL, unit gross, 2025 (additive bps; not a backtest)", ylabel="bps")
+ax.legend()
+ax.grid(ls="--", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+# 6. Summary
+
+```{python}
+s, p = summary.iloc[0], pnl_table.iloc[0]
+
+
+def verdict(tstat):
+    return "significant at 5%" if abs(tstat) > 1.96 else "not significant at 5%"
+
+
+val = validation.xs("rank IC", level="metric")
+display(Markdown(f"""
+- **Train (walk-forward 2020--2024):** rank IC {val.loc['selkirk', 'mean']:.4f} (t = {val.loc['selkirk', 't']:.2f});
+  adding Selkirk to Raven raises the rank IC by {val.loc['gain over raven', 'mean']:.4f}
+  (t = {val.loc['gain over raven', 't']:.2f}).
+- **2025 IC:** {s['IC']:.4f} (t = {s['t(IC)']:.2f}, {verdict(s['t(IC)'])}); rank IC {s['rank IC']:.4f}
+  (t = {s['t(rank IC)']:.2f}, {verdict(s['t(rank IC)'])}); positive on {s['IC > 0 (%)']:.1f}% of days.
+- **Quintiles:** Q5 $-$ Q1 = {quint.iloc[0]['Q5-Q1']:.2f} bps per day (t = {quint.iloc[0]['t(Q5-Q1)']:.2f}).
+- **Pseudo PnL:** {p['mean (bps)']:.2f} bps per day at unit gross (t = {p['t']:.2f}), annualized Sharpe
+  {p['Sharpe (ann.)']:.2f}, before trading costs; turnover {p['turnover per decision']:.3f} per decision.
+- **Ensemble:** correlation with Raven {corr:.3f}; Raven + Selkirk 2025 rank IC {ens.loc['Raven + Selkirk', 'rank IC']:.4f}
+  vs. Raven {ens.loc['Raven', 'rank IC']:.4f}.
+- One year of test data gives wide error bars; the t-stats use Newey-West errors ({NW_LAGS} lags).
+"""))
+```
