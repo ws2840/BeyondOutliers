@@ -119,10 +119,13 @@ At each decision time the optimizer chooses dollar holdings $h$ to maximize the 
 $$
 f^\top h \;-\; \lambda\, h^\top \Sigma h \;-\; \kappa\, a^\top |h - h_0| \qquad \text{subject to } \|h\|_1 \le \$200\text{M},
 $$
-where $f$ is the forecast, $\Sigma$ the covariance matrix, $a$ the half spread and $h_0$ the current holdings. The
+where $f$ is the forecast, $\Sigma$ the covariance matrix, $a$ the half spread as a fraction of price and $h_0$ the current holdings. The
 three terms reward expected return, penalize risk and penalize the cost of trading; we currently set $\lambda =
 5.7\times 10^{-7}$ and $\kappa = 1$, with capital of \$100M. An accountant then executes the trades in round
-lots, deducts the spread, and records profit, cost, turnover and predicted risk for each day.
+lots, deducts the spread, and records profit, cost, turnover and predicted risk for each day. The simulation is
+deliberately simple: a trade executes at the close of the bar in which the forecast is made, at the quoted half
+spread, with no delay or market impact; short positions receive the sale proceeds without paying a borrowing fee,
+and the only constraint is the gross limit. These assumptions flatter the results somewhat.
 
 To evaluate the optimizer independently of any particular alpha model, we supplied it with artificial forecasts
 whose skill we control. Each one mixes the realized return with random noise, in a proportion that fixes its
