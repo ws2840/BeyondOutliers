@@ -1,0 +1,330 @@
+---
+title: "Forecast Analytics: Common Raven"
+subtitle: "BeyondOutliers | 1-day forward residual return forecast, 2025 test period"
+date: today
+format:
+  pdf:
+    documentclass: article
+    fontsize: 11pt
+    papersize: letter
+    geometry: margin=0.95in
+    toc: false
+    number-sections: false
+    include-in-header:
+      text: \usepackage{needspace}
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+import io
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from IPython.display import Markdown, display
+
+ROOT = Path.cwd().parents[2]
+sys.path.append(str(ROOT / "Python"))
+from forecasts.MODEL_common_raven.common_raven_fit import fit
+from forecasts.MODEL_common_raven.common_raven_forecast_gen import PARAMS
+
+TEST_START = pd.Timestamp("2025-01-01", tz="US/Eastern")
+NW_LAGS = 5
+
+
+def table(df, digits=3):
+    """Show a DataFrame as a markdown table."""
+    df = df.reset_index()
+    cells = [[f"{v:,.{digits}f}" if isinstance(v, (float, np.floating)) else str(v) for v in row]
+             for row in df.astype(object).to_numpy()]
+    lines = ["| " + " | ".join(map(str, df.columns)) + " |", "|" + "---:|" * len(df.columns)]
+    display(Markdown("\n".join(lines + ["| " + " | ".join(row) + " |" for row in cells])))
+
+
+def nw_t(s, lags=NW_LAGS):
+    """Newey-West t-stat of the mean of a daily series."""
+    e = s.dropna().to_numpy(float)
+    d = e - e.mean()
+    n = len(e)
+    lrv = d @ d / n + 2 * sum((1 - k / (lags + 1)) * (d[k:] @ d[:-k]) / n for k in range(1, lags + 1))
+    return e.mean() / np.sqrt(lrv / n)
+
+
+forecast = pd.read_parquet(ROOT / "data" / "forecasts" / "common_raven" / "forecast.parquet")
+target = pd.read_parquet(ROOT / "data" / "target" / "1h_bar.parquet")
+feature = pd.read_parquet(ROOT / "data" / "forecasts" / "common_raven" / "feature1.parquet")
+df = (forecast[forecast.index >= TEST_START].reset_index().rename(columns={"symbol": "ticker"})
+      .merge(target.reset_index(), on=["ts", "ticker"], how="inner")
+      .merge(feature[feature.index >= TEST_START].reset_index()[["ts", "ticker", *PARAMS]], on=["ts", "ticker"]))
+df["date"] = df["ts"].dt.tz_localize(None).dt.normalize()
+df["hour"] = df["ts"].dt.hour
+```
+
+# 1. Model and data
+
+The forecast is a pooled no-intercept multiple linear regression of the 1-day forward residual return $y_{i,t}$
+(`data/target/1h_bar.parquet`), weighted by residual risk ($w_i = 1/\sigma_i^2$, specific variance from
+`data/specific_risk`, known at the start of the day), on two features (`common_raven_feature_gen.py`). Decisions are
+at 10:00, ..., 15:00. Selection and fit use only the train period (2019-05-02 to 2024-12-31,
+`common_raven_fit.py`); every number after this section is on the 2025 test period.
+
+- **`rev_spr`, spread-gated residual reversal.** EMA of the stock's hourly residual returns (half-life 7 hours),
+  made close to normal with a signed log, z-scored across stocks, multiplied by the stock's cross-sectional rank of
+  relative half-spread (5-day EMA), and z-scored again. The reversal is a liquidity-provision effect: it is about zero
+  for the tightest-spread third of stocks and strong elsewhere.
+- **`sue_a`, earnings surprise vs analyst consensus** (post-earnings-announcement drift), from WRDS I/B/E/S: actual
+  quarterly EPS minus the median of each analyst's last estimate in the 90 days before the announcement, over
+  $|\text{consensus}| + 0.10$; signed log, z-scored, held from the trading day after the announcement.
+
+Both features are multiplied by the day's median specific volatility, which gives the forecast a time-varying scale
+(alpha = volatility $\times$ IC $\times$ score, Grinold and Kahn Ch. 10--11) without changing the ranking.
+
+**Signal selection (train period).** 65 candidates were made close to normal without looking at the target (log of
+positive signals, signed log of fat-tailed signed signals). There were 43 market and order-book signals: EMAs of
+residual, factor, overnight and intraday returns, spread-gated reversals, volatility, range, volume, peer gap, close
+location, lottery and drawdown, and top-of-book imbalance, depth, order size, aggressor side and bounce. There were 22
+fundamental signals from WRDS Compustat and I/B/E/S: earnings surprises, the announcement return, analyst revisions,
+the earnings calendar, profitability, accruals, growth, issuance and R&D. Forward selection on the joint weighted
+regression added a signal only if its Fama-MacBeth t-stat (Newey-West, 5 lags; target winsorized at $\pm 5$ specific
+vols) passed Bonferroni at 95% family-wise over the 65 candidates ($|t| > 3.36$). Two signals passed; the next best,
+trade aggressor side, had $t = -3.3$. A looser $|t| > 2$ rule admitted 8 signals and did not improve validation IC.
+
+```{python}
+with redirect_stdout(io.StringIO()):  # keep the fit's console printout out of the PDF
+    train_fit, validation = fit()
+assert np.allclose(train_fit["coefficient"], pd.Series(PARAMS)[train_fit.index])  # PARAMS match the fit
+coef = pd.DataFrame({"bps per unit": 1e4 * train_fit["coefficient"], "t clustered by day": train_fit["t clustered by day"],
+                     "t Fama-MacBeth": train_fit["t Fama-MacBeth"]})
+coef.index.name = "feature"
+table(coef, 2)
+```
+
+```{python}
+val_year = validation.groupby(pd.to_datetime(validation.index).year).mean().to_frame("validation IC").T
+val_year.columns = val_year.columns.astype(str)
+val_year["all"] = validation.mean()
+val_year["t"] = nw_t(validation)
+val_year.index.name = "walk-forward"
+table(val_year, 4)
+```
+
+The first table gives the final train fit. The coefficients are in return per unit of feature (features are in daily
+return units, so they read like an IC): negative on reversal and positive on the earnings surprise. The second table
+gives the walk-forward validation IC: each year is predicted by a fit on earlier train years. The plain OLS t-stat
+would overstate significance. A day's six decision-time targets overlap almost entirely and consecutive days
+overlap, so the t-stats above cluster by day or use Fama-MacBeth with Newey-West errors.
+
+The 2025 test results below should be read with one caveat: 2025 was also scored for two earlier versions of this
+model (reversal only, without and with the signed log). Each version was chosen on train data only.
+
+```{python}
+coverage = pd.DataFrame({"rows": [f"{len(df):,}"], "days": [df["date"].nunique()], "tickers": [df["ticker"].nunique()],
+                         "first": [df["date"].min().date()], "last": [df["date"].max().date()]}, index=["test"])
+coverage.index.name = "period"
+table(coverage)
+```
+
+Forecasts without a target are dropped: decisions whose target window touches an NYSE half day, and decisions on
+2025-12-30, whose window ends after the data.
+
+# 2. Information coefficient
+
+IC is the cross-sectional correlation between forecast and target at each decision time: Pearson (IC) and Spearman
+(rank IC). Each day's IC is the average over its six decision times. t-stats use the daily series with Newey-West
+errors (`{python} NW_LAGS` lags). ICIR is the annualized mean / std of daily IC.
+
+```{python}
+def ic_at(g):
+    return pd.Series({"ic": g["forecast"].corr(g["ret"]), "rank_ic": g["forecast"].corr(g["ret"], method="spearman")})
+
+ic = df.groupby(["ts", "date", "hour"])[["forecast", "ret"]].apply(ic_at).reset_index()
+daily_ic = ic.groupby("date")[["ic", "rank_ic"]].mean()
+
+
+def ic_summary(d):
+    return pd.Series({"days": len(d), "IC": d["ic"].mean(), "t(IC)": nw_t(d["ic"]),
+                      "rank IC": d["rank_ic"].mean(), "t(rank IC)": nw_t(d["rank_ic"]),
+                      "ICIR": d["ic"].mean() / d["ic"].std() * np.sqrt(252), "IC > 0 (%)": 100 * (d["ic"] > 0).mean()})
+
+summary = ic_summary(daily_ic).to_frame("2025").T
+summary["days"] = summary["days"].astype(int)
+summary.index.name = "period"
+table(summary, 4)
+```
+
+```{python}
+by_quarter = daily_ic.groupby(daily_ic.index.to_period("Q")).apply(ic_summary)
+by_quarter["days"] = by_quarter["days"].astype(int)
+by_quarter.index = by_quarter.index.astype(str)
+by_quarter.index.name = "quarter"
+table(by_quarter, 4)
+```
+
+```{python}
+by_hour = ic.groupby("hour")[["ic", "rank_ic"]].agg(["mean", lambda s: s.mean() / s.std() * np.sqrt(len(s))])
+by_hour.columns = ["IC", "t(IC, iid)", "rank IC", "t(rank IC, iid)"]
+by_hour.index = [f"{h}:00" for h in by_hour.index]
+by_hour.index.name = "decision"
+table(by_hour, 4)
+```
+
+By decision hour, each hour's daily targets do not overlap, so the iid t-stat applies.
+
+```{python}
+rows = {}
+for name, beta in PARAMS.items():
+    sign = np.sign(beta)  # IC in the direction the model trades the feature
+    feature_ic = df.groupby("ts")[[name, "ret"]].apply(lambda g: g[name].corr(g["ret"]))
+    daily = sign * feature_ic.groupby(df.groupby("ts")["date"].first()).mean()
+    rows[name] = {"IC": daily.mean(), "t(IC)": nw_t(daily), "IC > 0 (%)": 100 * (daily > 0).mean()}
+rows["corr(rev_spr, sue_a)"] = {"IC": df.groupby("ts")[["rev_spr", "sue_a"]].apply(
+    lambda g: g["rev_spr"].corr(g["sue_a"])).mean(), "t(IC)": np.nan, "IC > 0 (%)": np.nan}
+feature_table = pd.DataFrame(rows).T
+feature_table.index.name = "feature"
+table(feature_table, 4)
+```
+
+The table above gives each feature's own 2025 IC, signed by its coefficient (positive = the feature predicts in the
+direction the model trades it), with Newey-West t-stats. The last row is the average cross-sectional correlation
+between the two features: they are nearly orthogonal, so the earnings surprise diversifies the reversal.
+
+```{python}
+#| fig-height: 3.2
+fig, ax = plt.subplots(figsize=(9, 3.2))
+ax.plot(daily_ic.index, daily_ic["ic"].cumsum(), color="#1f6f99", lw=1.2, label="IC")
+ax.plot(daily_ic.index, daily_ic["rank_ic"].cumsum(), color="#c0392b", lw=1.2, label="rank IC")
+ax.axhline(0, color="k", lw=0.5)
+ax.set(title="Cumulative daily IC, 2025", ylabel="sum of daily IC")
+ax.legend()
+ax.grid(ls="--", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+# 3. Forecast quintiles
+
+At each decision time, stocks are sorted into forecast quintiles (Q1 = lowest forecast). The table reports the mean
+1-day target in bps. Q5 $-$ Q1 is averaged by day; its t-stat uses Newey-West errors.
+
+```{python}
+df["quintile"] = df.groupby("ts")["forecast"].transform(lambda s: pd.qcut(s.rank(method="first"), 5, labels=False) + 1)
+q_daily = (df.groupby(["ts", "date", "quintile"])["ret"].mean().unstack("quintile") * 1e4).groupby("date").mean()
+spread = q_daily[5] - q_daily[1]
+quint = pd.concat([q_daily.mean().rename(lambda q: f"Q{q}"),
+                   pd.Series({"Q5-Q1": spread.mean(), "t(Q5-Q1)": nw_t(spread)})]).to_frame("2025 (bps)").T
+quint.index.name = "period"
+table(quint, 2)
+```
+
+```{python}
+tails = df.groupby("quintile")["ret"].quantile([0.01, 0.05, 0.95, 0.99]).unstack() * 1e4
+tails.columns = [f"p{int(round(100 * c)):02d} (bps)" for c in tails.columns]
+tails.index = [f"Q{int(q)}" for q in tails.index]
+tails.index.name = "quintile"
+table(tails, 1)
+```
+
+The table above gives the tails of the 1-day target in each quintile: wider tails in Q1 and Q5 mean the extreme
+forecasts come from riskier stocks.
+
+# 4. Persistence and information decay
+
+Autocorrelation is the cross-sectional correlation of a signal with its own value $k$ decision steps earlier, for the
+same stocks (1 step = 1 hour, 6 steps $\approx$ 1 trading day); it sets turnover. The stale-forecast IC is the IC of
+the forecast made $k$ steps earlier against the current target (Grinold and Kahn Ch. 13).
+
+```{python}
+def wide(frame, col):
+    return frame.reset_index().pivot(index="ts", columns="ticker", values=col)
+
+
+def row_corr(a, b):
+    m = a.notna() & b.notna()
+    a, b = a.where(m), b.where(m)
+    a, b = a.sub(a.mean(axis=1), axis=0), b.sub(b.mean(axis=1), axis=0)
+    return (a * b).sum(axis=1) / np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
+
+
+LAGS = {"1h": 1, "2h": 2, "3h": 3, "1d": 6, "2d": 12, "5d": 30, "10d": 60, "21d": 126}
+fc = wide(forecast.rename(columns={"symbol": "ticker"}), "forecast")
+series = {"forecast": fc, **{name: wide(feature, name).reindex(index=fc.index, columns=fc.columns) for name in PARAMS}}
+in_test = fc.index >= TEST_START
+persistence = pd.DataFrame({name: {lag: row_corr(m, m.shift(k))[in_test].mean() for lag, k in LAGS.items()}
+                            for name, m in series.items()}).T
+persistence.index.name = "autocorrelation"
+table(persistence, 3)
+
+y_wide = wide(target, "ret").reindex(index=fc.index, columns=fc.columns)
+decay = pd.DataFrame({"IC": {lag: row_corr(fc.shift(k), y_wide)[in_test].mean() for lag, k in {"fresh": 0, **LAGS}.items()}}).T
+decay.index.name = "stale forecast"
+table(decay, 4)
+```
+
+The reversal turns over within about a day (half-life of about 6 hours), while the earnings surprise is nearly constant
+between announcements, so the forecast's autocorrelation stays near 0.1 at long lags. Most of the information is used
+within a day, so hourly rebalancing is justified. The alpha alone would still turn over a lot, so the trading-cost
+penalty in the optimizer has to slow it down.
+
+# 5. Pseudo positions and PnL
+
+At each decision time the forecast is demeaned across stocks and scaled to unit gross exposure (0.5 long, 0.5 short),
+then held for one day. The daily PnL averages the six decision-time books (six staggered 1-day books, each with 1/6 of
+capital). This is a signal diagnostic, without trading costs, risk model or constraints; the residual target also
+removes factor exposure by construction.
+
+```{python}
+centered = df["forecast"] - df.groupby("ts")["forecast"].transform("mean")
+df["weight"] = centered / centered.abs().groupby(df["ts"]).transform("sum")
+pnl = (df["weight"] * df["ret"]).groupby([df["ts"], df["date"]]).sum().groupby(level="date").mean()
+var05 = pnl.quantile(0.05)
+pnl_table = pd.DataFrame({"days": [len(pnl)], "mean (bps)": [1e4 * pnl.mean()], "t": [nw_t(pnl)],
+                          "Sharpe (ann.)": [pnl.mean() / pnl.std() * np.sqrt(252)], "hit rate (%)": [100 * (pnl > 0).mean()],
+                          "5% VaR (bps)": [1e4 * var05], "5% CVaR (bps)": [1e4 * pnl[pnl <= var05].mean()],
+                          "worst day (bps)": [1e4 * pnl.min()]}, index=["2025"])
+pnl_table.index.name = "period"
+table(pnl_table, 2)
+```
+
+```{python}
+#| fig-height: 3.2
+fig, ax = plt.subplots(figsize=(9, 3.2))
+ax.plot(pnl.index, 1e4 * pnl.cumsum(), color="#1f6f99", lw=1.2)
+ax.axhline(0, color="k", lw=0.5)
+ax.set(title="Cumulative pseudo PnL, unit gross, 2025 (additive bps; not a backtest)", ylabel="bps")
+ax.grid(ls="--", alpha=0.3)
+fig.tight_layout()
+plt.show()
+```
+
+# 6. Summary
+
+```{python}
+s, p = summary.iloc[0], pnl_table.iloc[0]
+
+
+def verdict(tstat):
+    return "significant at 5%" if abs(tstat) > 1.96 else "not significant at 5%"
+
+beta_t = ", ".join(f"{name} t = {t:.2f}" for name, t in train_fit["t Fama-MacBeth"].items())
+display(Markdown(f"""
+- **Coefficients (train, Fama-MacBeth):** {beta_t}; both pass the Bonferroni bar of 3.36 used in selection.
+- **Validation IC (walk-forward, 2020--2024):** {validation.mean():.4f} (t = {nw_t(validation):.2f}).
+- **Test IC (2025):** mean {s['IC']:.4f} (t = {s['t(IC)']:.2f}, {verdict(s['t(IC)'])}); rank IC {s['rank IC']:.4f}
+  (t = {s['t(rank IC)']:.2f}, {verdict(s['t(rank IC)'])}); positive on {s['IC > 0 (%)']:.1f}% of days.
+- **Quintiles:** Q5 $-$ Q1 = {quint.iloc[0]['Q5-Q1']:.2f} bps per day (t = {quint.iloc[0]['t(Q5-Q1)']:.2f}).
+- **Persistence:** forecast autocorrelation {persistence.loc['forecast', '1h']:.2f} after 1 hour and
+  {persistence.loc['forecast', '1d']:.2f} after 1 day; a 1-day-old forecast keeps an IC of {decay.iloc[0]['1d']:.4f}.
+- **Pseudo PnL:** {p['mean (bps)']:.2f} bps per day at unit gross (t = {p['t']:.2f}), annualized Sharpe
+  {p['Sharpe (ann.)']:.2f}, before trading costs. The half spread in `data/spread/1h_bar.parquet` enters in the
+  simulator.
+- One year of test data gives wide error bars: the t-stats use Newey-West errors ({NW_LAGS} lags), since
+  decision-time targets overlap.
+"""))
+```
