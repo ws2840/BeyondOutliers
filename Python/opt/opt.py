@@ -39,17 +39,17 @@ class Simulator:
     and h0 the current holdings. Holdings are whole shares marked at the bar close; trades are rounded to lots of lot_size shares
     and paid from cash, along with their spread cost. Splits scale the shares and dividends are paid to cash."""
 
-    def __init__(self, model_name, begin, end, portfolio_setting=PortfolioSetting()):
+    def __init__(self, model_name, begin, end, portfolio_setting=None):
         self.model_name = model_name
-        self.portfolio_setting = portfolio_setting
+        self.portfolio_setting = portfolio_setting or PortfolioSetting()
         self.trading_days = self._get_trading_days(begin, end)
         self.forecast = pd.read_parquet(FORECAST_DIR / model_name / "forecast.parquet").sort_index()
         self.spread_cost = pd.read_parquet(SPREAD_COST_PATH).set_index("ts").sort_index()
 
         self.shares = pd.Series(dtype=float)  # whole shares held per ticker
         self.last_bar = pd.DataFrame(columns=["close", "split_factor", "adjust_factor"], dtype=float)  # per ticker at its last mark
-        self.cash = portfolio_setting.initial_capital
-        self.nav = portfolio_setting.initial_capital        # NAV at the previous close
+        self.cash = self.portfolio_setting.initial_capital
+        self.nav = self.portfolio_setting.initial_capital   # NAV at the previous close
         self.positions, self.trades, self.hours, self.daily = [], [], [], []
 
     def _get_trading_days(self, begin, end):
@@ -136,7 +136,8 @@ class Simulator:
             price = bars.loc[[ts]].set_index("ticker")["close"].dropna()
             universe = (loading.index.intersection(specific_vol.index).intersection(half_spread.index)
                         .intersection(price.index))
-            forecast = self.forecast.loc[[ts]].set_index("symbol")["forecast"].reindex(universe).fillna(0.0)
+            forecast = (self.forecast.loc[[ts]].set_index("symbol")["forecast"] if ts in self.forecast.index
+                        else pd.Series(dtype=float)).reindex(universe).fillna(0.0)  # no forecast at ts: no alpha
 
             # spread cost = half spread * shares traded, shares traded = |h - position| / price
             position = self._holdings().reindex(universe).fillna(0.0).to_numpy() / POSITION_UNIT
@@ -146,7 +147,11 @@ class Simulator:
                         + cp.sum_squares(cp.multiply(specific_vol[universe].to_numpy(), h)))
             objective = (forecast.to_numpy() @ h - risk_aversion * POSITION_UNIT * variance
                          - s.spread_cost_aversion * cost_per_dollar @ cp.abs(h - position))
-            cp.Problem(cp.Maximize(objective), [cp.norm1(h) <= s.max_gross / POSITION_UNIT]).solve(solver=cp.CLARABEL)
+            problem = cp.Problem(cp.Maximize(objective), [cp.norm1(h) <= s.max_gross / POSITION_UNIT])
+            problem.solve(solver=cp.CLARABEL)
+            if h.value is None or problem.status not in (cp.OPTIMAL, cp.OPTIMAL_INACCURATE):
+                print(f"  solver {problem.status} at {ts}: keeping current holdings")
+                h.value = position  # no trade in the universe this hour
 
             spread_cost, turnover = post_optimize(ts, pd.Series(h.value * POSITION_UNIT, index=universe), price,
                                                   half_spread, mid)
@@ -210,5 +215,5 @@ class Simulator:
 
 
 if __name__ == "__main__":
-    simulator = Simulator('common_raven', '2025-01-01', '2025-12-30')  # test period
+    simulator = Simulator('chihuahuan_raven', '2024-01-01', '2024-07-01')  # development period (2025 is the test period)
     simulator.run()

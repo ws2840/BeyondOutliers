@@ -1,0 +1,585 @@
+---
+title: "Forecast Analytics: Racoon Model"
+subtitle: "BeyondOutliers | 2020–2024 validation and 2025 held-out test"
+format:
+  pdf:
+    documentclass: article
+    fontsize: 10pt
+    papersize: letter
+    geometry: margin=0.65in
+    linestretch: 0.92
+    toc: false
+    number-sections: false
+    fig-pos: H
+    include-in-header:
+      text: |
+        \usepackage{titlesec}
+        \usepackage{titling}
+        \usepackage{longtable}
+        \setlength{\droptitle}{-2em}
+        \titlespacing*{\section}{0pt}{7pt}{3pt}
+        \titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.5em}{}
+        \AtBeginDocument{%
+          \setlength{\parskip}{3pt}%
+          \setlength{\parindent}{0pt}%
+          \setlength{\abovedisplayskip}{4pt}%
+          \setlength{\belowdisplayskip}{4pt}%
+          \setlength{\abovedisplayshortskip}{3pt}%
+          \setlength{\belowdisplayshortskip}{3pt}%
+          \setlength{\intextsep}{4pt}%
+          \setlength{\textfloatsep}{4pt}%
+          \setlength{\floatsep}{4pt}%
+          \setlength{\abovecaptionskip}{3pt}%
+          \setlength{\belowcaptionskip}{0pt}%
+          \renewcommand{\arraystretch}{0.93}%
+          \setlength{\LTpre}{3pt}%
+          \setlength{\LTpost}{3pt}%
+        }
+execute:
+  echo: false
+  warning: false
+  message: false
+jupyter: python3
+---
+
+```{python}
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import display, Markdown
+
+MODEL = "racoon"
+TZ = "US/Eastern"
+START = pd.Timestamp("2025-01-01", tz=TZ)
+END = pd.Timestamp("2025-12-31", tz=TZ)  # exclusive
+HOURS = set(range(10, 16))
+NW_LAGS = 5
+MIN_CS = 2  # same as the research IC evaluator
+FEATURES = ["res_1h", "res_1d", "res_ema4", "ema_x_yield_change", "ema_x_yield_vol"]
+KEYS = ["ts", "ticker"]
+
+# Resolve from either repository root or the notebook's directory.
+ROOT = next((p for p in (Path.cwd(), *Path.cwd().parents)
+             if (p / "Python/forecasts/MODEL_racoon/params.json").is_file()
+             and (p / "data/target/1h_bar.parquet").is_file()), None)
+if ROOT is None:
+    raise FileNotFoundError("Run inside BeyondOutliers with model parameters and team data available.")
+MODEL_DIR = ROOT / "Python/forecasts/MODEL_racoon"
+DATA = ROOT / "data/forecasts" / MODEL
+p = json.loads((MODEL_DIR / "params.json").read_text())
+if (p["model"] != "M4_residual_rates" or p["features"] != FEATURES or
+        float(p["lambda"]) != 1 or p["fit_intercept"] or float(p["intercept"]) != 0 or
+        pd.Timestamp(p["training_end"]) >= START.tz_localize(None)):
+    raise ValueError("Unexpected frozen model specification; do not refit on 2025.")
+beta = pd.Series(p["params"], dtype=float).reindex(FEATURES)
+if not np.isfinite(beta).all():
+    raise ValueError("Invalid frozen coefficients")
+
+
+def table(frame, digits=4):
+    # Render compact tables in Quarto without optional tabulate dependency.
+    d = frame.reset_index()
+    def fmt(v):
+        if pd.isna(v):
+            return "NA"
+        if isinstance(v, (float, np.floating)):
+            return f"{v:.{digits}f}"
+        return str(v)
+    def esc(v):
+        return fmt(v).replace("|", r"\|")
+    rows = ["| " + " | ".join(map(esc, d.columns)) + " |",
+            "| " + " | ".join(["---"] * len(d.columns)) + " |"]
+    rows += ["| " + " | ".join(map(esc, row)) + " |" for row in d.itertuples(index=False, name=None)]
+    display(Markdown("\n".join(rows)))
+
+
+def panel(path, columns, check_hours=True):
+    d = pd.read_parquet(path).reset_index().rename(columns={"symbol": "ticker"})
+    if not set(KEYS + columns).issubset(d.columns):
+        raise ValueError(f"Unexpected schema: {path}")
+    d = d[KEYS + columns].copy()
+    d["ts"] = pd.to_datetime(d["ts"])
+    if d.ts.dt.tz is None:
+        raise ValueError(f"Timezone-aware timestamps required: {path}")
+    d["ts"] = d.ts.dt.tz_convert(TZ)
+    d = d.loc[d.ts.ge(START) & d.ts.lt(END)].copy()
+    if d[KEYS].isna().any().any() or d.duplicated(KEYS).any():
+        raise ValueError(f"Null or duplicate keys: {path}")
+    if check_hours and not (d.ts.dt.hour.isin(HOURS) & d.ts.eq(d.ts.dt.floor("h"))).all():
+        raise ValueError(f"Unexpected decision timestamps: {path}")
+    return d.sort_values(KEYS).reset_index(drop=True)
+
+
+def nw_t(s, lags=NW_LAGS):
+    # Bartlett/Newey-West long-run variance of chronological daily values.
+    # Lags count observed days; gaps in diagnostic series are disclosed below.
+    if isinstance(s, pd.Series):
+        s = s.sort_index()
+    z = np.asarray(s, dtype=float)
+    z = z[np.isfinite(z)]
+    n = len(z)
+    if n < 2:
+        return np.nan
+    d = z - z.mean()
+    lag = min(lags, n - 1)
+    lrv = d @ d / n + 2 * sum((1-k/(lag+1)) * (d[k:] @ d[:-k])/n for k in range(1, lag+1))
+    return z.mean() / np.sqrt(lrv/n) if lrv > 0 else np.nan
+
+
+def add_time(d):
+    return d.assign(date=d.ts.dt.tz_localize(None).dt.normalize(), hour=d.ts.dt.hour)
+
+
+forecast = panel(DATA / "forecast.parquet", ["forecast"])
+feature = panel(DATA / "feature1.parquet", FEATURES)
+target = panel(ROOT / "data/target/1h_bar.parquet", ["ret"])
+if forecast.empty or target.empty:
+    raise ValueError("No observations in 2025 test window")
+if not np.isfinite(forecast.forecast).all():
+    raise ValueError("Non-finite forecasts")
+repro = forecast.merge(feature, on=KEYS, how="outer", validate="one_to_one", indicator=True)
+if not repro._merge.eq("both").all() or not np.isfinite(repro[FEATURES].to_numpy(float)).all():
+    raise ValueError("Forecast and feature keys/values do not match")
+reconstructed = repro[FEATURES].to_numpy(float) @ beta.to_numpy()
+max_error = np.max(np.abs(repro.forecast.to_numpy() - reconstructed))
+if not np.allclose(repro.forecast, reconstructed, rtol=1e-8, atol=1e-12):
+    raise ValueError("Forecast does not reproduce frozen coefficients")
+
+target_valid = target.loc[np.isfinite(target.ret)].copy()
+df = add_time(repro.drop(columns="_merge").merge(target_valid, on=KEYS, how="inner", validate="one_to_one"))
+if df.empty:
+    raise ValueError("No matched forecasts and targets")
+```
+
+# 1. Model and test data
+
+Racoon predicts one-trading-day forward residual returns at 10:00--15:00 US/Eastern using no-intercept ridge ($\lambda=1$):
+
+$$\hat y_{i,t}=\beta_1 r^{res}_{i,t,1h}+\beta_2 r^{res}_{i,t,1d}+\beta_3 E_{i,t}+\beta_4 E_{i,t}\Delta Y_t+\beta_5 E_{i,t}V_t.$$
+
+| Feature | Definition |
+|:---|:---|
+| `res_1h` | Latest completed hourly residual return, $r^{res}_{i,t,1h}$. |
+| `res_1d` | Sum of the last seven consecutive residual-return bars, including the latest completed bar. |
+| `res_ema4` | Residual-return EMA with a four-observed-bar half-life; cross-sectionally z-scored and clipped at $\pm3$ ($E_{i,t}$). |
+| `ema_x_yield_change` | $E_{i,t}\Delta Y_t$: EMA interacted with the latest available change in the 10-year Treasury yield (bps). |
+| `ema_x_yield_vol` | $E_{i,t}V_t$: EMA interacted with the rolling standard deviation of the last 20 observed yield changes (bps). |
+
+Target $y_{i,t}$ sums the next seven residual-return bars. Yield data: FRED DGS10, lagged two federal business days. Historical release times, vintages and intraday bar availability remain unverified.
+
+```{python}
+display(Markdown(f"**Training:** {p['training_start']} to {p['training_end']}. **Walk-forward validation (2020–2024):** IC = {p['validation_mean_ic']:.6f}. **Test:** 2025, frozen coefficients, no refitting. Verified {len(forecast):,} forecasts against frozen coefficients (max error {max_error:.2e}); {len(df):,} matched rows, {df.date.nunique()} days."))
+```
+
+# 2. Information coefficient
+
+IC and Rank IC are Pearson and Spearman forecast–target correlations across stocks at each timestamp, averaged by day. HAC t tests a zero daily mean (Newey--West, five observed-day lags). ICIR = mean daily IC / SD $\times\sqrt{252}$; IC > 0 (%) is the share of positive-IC days.
+
+```{python}
+def ic_at(g):
+    if len(g) < MIN_CS or g.forecast.nunique() < 2 or g.ret.nunique() < 2:
+        return pd.Series({"ic": np.nan, "rank_ic": np.nan})
+    return pd.Series({"ic": g.forecast.corr(g.ret),
+                      "rank_ic": g.forecast.corr(g.ret, method="spearman")})
+
+ic = df.groupby(["ts", "date"], sort=True)[["forecast", "ret"]].apply(ic_at).dropna()
+if ic.empty:
+    raise ValueError("No valid cross-sectional ICs")
+daily = ic.groupby(level="date").mean().sort_index()
+sd = daily.ic.std(ddof=1)
+summary = pd.DataFrame({"IC": [daily.ic.mean()], "Rank IC": [daily.rank_ic.mean()],
+                        "HAC t(IC)": [nw_t(daily.ic)], "HAC t(rank)": [nw_t(daily.rank_ic)],
+                        "ICIR": [daily.ic.mean()/sd*np.sqrt(252) if sd > 0 else np.nan],
+                        "IC > 0 (%)": [100*daily.ic.gt(0).mean()]},
+                       index=pd.Index(["2025"], name="Test"))
+table(summary, 4)
+```
+
+```{python}
+#| fig-width: 7.2
+#| fig-height: 1.8
+#| out-width: "96%"
+fig, ax = plt.subplots(figsize=(7.2, 1.8))
+ax.plot(daily.index, daily.ic.cumsum(), label="Pearson IC", lw=1.2)
+ax.plot(daily.index, daily.rank_ic.cumsum(), label="Rank IC", lw=1.2)
+ax.axhline(0, color="k", lw=.5)
+ax.set(title="Cumulative daily IC", ylabel="Sum of IC")
+ax.legend(loc="best", fontsize=8); ax.grid(alpha=.2); fig.tight_layout(); plt.show()
+```
+
+```{=latex}
+\newpage
+```
+
+# 3. Forecast quintiles and tails
+
+Matched forecasts are ranked within each timestamp (Q1 lowest, Q5 highest; ties by ticker). Constant scores and groups below five stocks are excluded. Means are averaged by timestamp then day; P01/P05/P95/P99 are pooled target percentiles. Q5−Q1 is the top-minus-bottom spread. All returns are in bps.
+
+```{python}
+def quintiles(s):
+    if len(s) < 5 or s.nunique() < 2:
+        return pd.Series(np.nan, index=s.index)
+    return pd.qcut(s.rank(method="first"), 5, labels=False) + 1
+
+q = df.sort_values(KEYS)[KEYS + ["date", "forecast", "ret"]].copy()
+q["quintile"] = q.groupby("ts").forecast.transform(quintiles)
+q = q.dropna(subset=["quintile"])
+q_hour = q.groupby(["ts", "date", "quintile"]).ret.mean().unstack().reindex(columns=range(1,6)).dropna()*1e4
+q_daily = q_hour.groupby(level="date").mean()
+spread = q_daily[5] - q_daily[1]
+tails = q.groupby("quintile").ret.quantile([.01,.05,.95,.99]).unstack()*1e4
+tails.columns = ["P01", "P05", "P95", "P99"]
+quint = pd.concat([q_daily.mean().rename("Mean"), tails], axis=1)
+quint.index = pd.Index([f"Q{int(c)}" for c in quint.index], name="Bucket")
+table(quint, 2)
+display(Markdown(f"**Q5 − Q1:** {spread.mean():.3f} bps (HAC t = {nw_t(spread):.3f})."))
+```
+
+# 4. Pseudo positions and PnL
+
+Demean forecasts and divide by their absolute sum: zero net, unit gross (zero weights for constant signals). Average up to six overlapping one-day books per day. Forecasts alone define positions; matched-sample returns diagnose signal quality. Mean = average daily score; Sharpe-like = mean / SD $\times\sqrt{252}$; Hit = positive-day share; P05 = daily 5th percentile; Tail mean = mean at or below P05.
+
+```{python}
+def pseudo_weights(frame):
+    x = frame[KEYS + ["forecast"]].copy()
+    centered = x.forecast - x.groupby("ts").forecast.transform("mean")
+    gross = centered.abs().groupby(x.ts).transform("sum")
+    x["weight"] = centered.div(gross.where(gross > 0)).fillna(0.)
+    return x
+
+matched = add_time(pseudo_weights(df).merge(df[KEYS+["ret"]], on=KEYS, validate="one_to_one"))
+pnl = (matched.weight*matched.ret).groupby([matched.ts,matched.date]).sum().groupby(level="date").mean().sort_index()
+var = pnl.quantile(.05)
+sd = pnl.std(ddof=1)
+table(pd.DataFrame({"Mean (bps)": [1e4*pnl.mean()], "HAC t": [nw_t(pnl)],
+                    "Sharpe-like": [pnl.mean()/sd*np.sqrt(252) if sd > 0 else np.nan],
+                    "Hit (%)": [100*pnl.gt(0).mean()], "P05 (bps)": [1e4*var],
+                    "Tail mean (bps)": [1e4*pnl[pnl.le(var)].mean()]},
+                   index=pd.Index(["Matched"],name="Sample")), 3)
+
+# Coverage: form weights from ALL forecasts before looking at future targets.
+# Missing returns are not imputed and weights are not renormalized here.
+book = add_time(pseudo_weights(forecast).merge(
+    target_valid, on=KEYS, how="left", validate="one_to_one"))
+observed = book.ret.notna()
+abs_weight = book.weight.abs()
+total_gross = abs_weight.sum()
+covered_gross = abs_weight[observed].sum()
+weighted_coverage = covered_gross / total_gross if total_gross > 0 else np.nan
+
+coverage = pd.DataFrame({
+    "Metric": ["Forecast observations", "Matched observations",
+               "Forecast matching (%)", "Target coverage (%)",
+               "Weighted return coverage (%)"],
+    "Value": [f"{len(forecast):,}", f"{observed.sum():,}",
+              f"{100 * observed.mean():.2f}",
+              f"{100 * observed.sum() / len(target_valid):.2f}",
+              f"{100 * weighted_coverage:.2f}" if np.isfinite(weighted_coverage) else "NA"]
+}).set_index("Metric")
+coverage_display = coverage["Value"].rename(index={
+    "Forecast observations": "Forecast rows", "Matched observations": "Matched rows",
+    "Forecast matching (%)": "Forecast match (%)", "Target coverage (%)": "Target cover (%)",
+    "Weighted return coverage (%)": "Weight cover (%)"
+}).to_frame().T
+coverage_display.index = pd.Index(["2025"], name="Test")
+table(coverage_display, 2)
+display(Markdown("Weighted coverage is the share of absolute forecast-only weight with observed targets. "
+                 "Pseudo PnL uses matched observations; executable returns, missing-return handling and costs "
+                 "are evaluated by the team optimizer."))
+```
+
+```{python}
+#| fig-width: 7.2
+#| fig-height: 1.7
+#| out-width: "96%"
+fig, ax = plt.subplots(figsize=(7.2,1.7))
+ax.plot(pnl.index, pnl.cumsum()*1e4, lw=1.2)
+ax.axhline(0,color="k",lw=.5)
+ax.set(title="Cumulative matched-sample pseudo PnL (not a backtest)",ylabel="Additive bps")
+ax.grid(alpha=.2); fig.tight_layout(); plt.show()
+```
+
+**Limitations.** Scores exclude execution costs, financing and risk constraints; Sharpe-like is not net portfolio Sharpe. HAC is approximate. Compare common stock-time keys; do not retune the model or ensemble on 2025.
+
+```{=latex}
+\newpage
+```
+
+# 5. Team comparison diagnostics
+
+The 2020--2024 row uses the original expanding-window validation predictions, not the final full-sample coefficients. The 2025 row uses the frozen held-out forecasts. Do not combine metrics across periods. Validation is conditional on the original common-candidate estimation sample and the selected specification; its t-statistics are descriptive after model selection.
+
+```{python}
+from pathlib import Path
+import os
+import json
+import numpy as np
+import pandas as pd
+
+METRIC_TZ = 'US/Eastern'
+METRIC_KEYS = ['ts', 'ticker']
+METRIC_FEATURES = ['res_1h', 'res_1d', 'res_ema4', 'ema_x_yield_change', 'ema_x_yield_vol']
+METRIC_SPEC = 'M4_residual_rates'
+METRIC_LAMBDA = 1.0
+
+
+def metric_panel(frame, values):
+    if 'ts' not in frame.columns or ('ticker' not in frame.columns and 'symbol' not in frame.columns):
+        frame = frame.reset_index()
+    frame = frame.rename(columns={'symbol': 'ticker'})
+    if not frame.columns.is_unique or not set(METRIC_KEYS + values).issubset(frame.columns):
+        raise ValueError(f'Expected unique columns {METRIC_KEYS + values}')
+    frame = frame[METRIC_KEYS + values].copy()
+    frame['ts'] = pd.to_datetime(frame.ts)
+    if frame.ts.dt.tz is None:
+        raise ValueError('Timezone-aware timestamps are required')
+    frame['ts'] = frame.ts.dt.tz_convert(METRIC_TZ)
+    frame = frame.loc[frame.ts.dt.hour.between(10, 15)].copy()
+    if frame[METRIC_KEYS].isna().any().any() or frame.duplicated(METRIC_KEYS).any():
+        raise ValueError('Null or duplicate decision keys')
+    if not frame.ts.eq(frame.ts.dt.floor('h')).all():
+        raise ValueError('Expected hourly decisions')
+    for col in values:
+        frame[col] = pd.to_numeric(frame[col], errors='raise')
+    return frame.sort_values(METRIC_KEYS).reset_index(drop=True)
+
+
+def metric_days(ts):
+    return ts.dt.tz_localize(None).dt.normalize()
+
+
+def metric_window(frame, start, end):
+    return frame.loc[frame.ts.ge(pd.Timestamp(start, tz=METRIC_TZ)) &
+                     frame.ts.lt(pd.Timestamp(end, tz=METRIC_TZ))].copy()
+
+
+def metric_daily_corr(frame, a, b, rank=False):
+    """Equal-weight timestamps within days; equal-weight days thereafter."""
+    v = frame.loc[np.isfinite(frame[a]) & np.isfinite(frame[b]), ['ts', a, b]].copy()
+    if v.empty:
+        return pd.Series(dtype=float)
+    valid = v.groupby('ts')[[a, b]].transform('nunique').ge(2).all(axis=1)
+    v = v.loc[valid].copy()
+    if v.empty:
+        return pd.Series(dtype=float)
+    if rank:
+        v[[a, b]] = v.groupby('ts', sort=False)[[a, b]].rank(method='average')
+    centered = v[[a, b]] - v.groupby('ts', sort=False)[[a, b]].transform('mean')
+    sums = pd.DataFrame({'xx': centered[a]**2, 'yy': centered[b]**2,
+                         'xy': centered[a]*centered[b], 'ts': v.ts}).groupby('ts').sum()
+    den = np.sqrt(sums.xx * sums.yy)
+    hourly = sums.xy.div(den.where(den > 0)).clip(-1, 1).dropna()
+    return hourly.groupby(hourly.index.tz_convert(METRIC_TZ).tz_localize(None).normalize()).mean().sort_index()
+
+
+def metric_t(s, hac=True):
+    x = np.asarray(s.sort_index().dropna(), dtype=float)
+    x = x[np.isfinite(x)]
+    n = len(x)
+    if n < 2:
+        return np.nan
+    if not hac:
+        sd = x.std(ddof=1)
+        return x.mean()*np.sqrt(n)/sd if sd > 0 else np.nan
+    z = x - x.mean()
+    lag = min(5, n-1)
+    lrv = z @ z/n + 2*sum((1-k/(lag+1))*(z[k:]@z[:-k])/n for k in range(1, lag+1))
+    return x.mean()/np.sqrt(lrv/n) if lrv > 0 else np.nan
+
+
+def metric_dynamics(frame, split_years=False):
+    """Raw-score Pearson persistence on shared names; half-L1 turnover on union.
+    Pairs are consecutive observed decisions, including overnight; skip annual
+    fold boundaries for validation. Weights: demeaned forecasts / sum(abs()).
+    """
+    wide = frame.pivot(index='ts', columns='ticker', values='forecast').sort_index()
+    times = wide.index
+    arr = wide.to_numpy(dtype=float)
+    pers, turns = [], []
+    skipped = 0
+    for i in range(1, len(times)):
+        if split_years and times[i].year != times[i-1].year:
+            skipped += 1
+            continue
+        a, b = arr[i-1], arr[i]
+        ma, mb = np.isfinite(a), np.isfinite(b)
+        common = ma & mb
+        if common.sum() >= 2:
+            x, y = a[common], b[common]
+            x, y = x-x.mean(), y-y.mean()
+            den = np.linalg.norm(x)*np.linalg.norm(y)
+            if den > 0:
+                pers.append(float(np.clip(x@y/den, -1, 1)))
+        def weights(s, mask):
+            w = np.zeros(len(s))
+            if mask.any() and np.ptp(s[mask]) > 0:
+                x = s[mask] - s[mask].mean()
+                gross = np.abs(x).sum()
+                if gross > 0:
+                    w[mask] = x/gross
+            return w
+        turns.append(float(.5*np.abs(weights(a, ma)-weights(b, mb)).sum()))
+    return {'Persistence': float(np.mean(pers)) if pers else np.nan,
+            'Turnover': float(np.mean(turns)) if turns else np.nan,
+            'persistence_pairs': len(pers), 'turnover_pairs': len(turns),
+            'skipped_fold_boundaries': skipped}
+
+
+def metric_raven(root, period, racoon):
+    validation = period == 'validation'
+    env = 'RAVEN_VALIDATION_PATH' if validation else 'RAVEN_TEST_PATH'
+    start, end = ('2020-01-01', '2025-01-01') if validation else ('2025-01-01', '2025-12-31')
+    # An ordinary forecast.parquet is NOT assumed to be walk-forward OOF data.
+    names = (['validation_forecast.parquet', 'forecast_validation.parquet', 'oof_forecast.parquet']
+             if validation else ['forecast.parquet'])
+    configured = os.environ.get(env)
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_absolute():
+            path = root/path
+        if not path.is_file():
+            return np.nan, f'{env} does not exist: {path}', 0, 0
+    else:
+        candidates = [root/'data/forecasts'/m/n for m in ['chihuahuan_raven','raven'] for n in names]
+        if validation:
+            # Output of rebuild_raven_oof.py, which checks Raven's reported IC and HAC t.
+            rebuilt = root/'research_local/results/raven_oof_forecast.parquet'
+            if rebuilt.is_file():
+                candidates = [rebuilt]
+        found = [p for p in candidates if p.is_file()]
+        if len(found) != 1:
+            return np.nan, (f'Set {env} to the correct Raven file; '
+                            f'{len(found)} automatic candidates found.'), 0, 0
+        path = found[0]
+    r = metric_window(metric_panel(pd.read_parquet(path), ['forecast']), start, end)
+    r = r.loc[np.isfinite(r.forecast)].rename(columns={'forecast':'raven'})
+    if r.empty:
+        return np.nan, f'{path.name} has no forecasts in the requested period.', 0, 0
+    common = racoon[METRIC_KEYS+['forecast']].merge(r, on=METRIC_KEYS, validate='one_to_one')
+    c = metric_daily_corr(common, 'forecast', 'raven')
+    msg = f'{path.relative_to(root) if path.is_relative_to(root) else path}; pairwise common forecast keys.'
+    if validation:
+        msg += ' Verify that Raven forecasts are genuinely walk-forward OOF.'
+    return float(c.mean()), msg, len(common), len(c)
+
+
+def metric_validation(root, params):
+    result = root/'research_local/results/residual_macro_ridge'
+    required = [result/n for n in ['daily_validation_ic.csv','best_daily_rank_ic.csv','annual_coefficients.csv']]
+    if not all(p.is_file() for p in required):
+        missing = ', '.join(p.name for p in required if not p.is_file())
+        return None, f'Validation source files missing: {missing}.'
+    def selected(path):
+        d = pd.read_csv(path, float_precision="round_trip")
+        return d.loc[d.spec.eq(METRIC_SPEC) & np.isclose(d['lambda'], METRIC_LAMBDA)].copy()
+    def series(path, value):
+        d = selected(path)
+        d['day'] = pd.to_datetime(d.day)
+        s = d.set_index('day')[value].sort_index()
+        if s.empty or not s.index.is_unique or not np.isfinite(s).all():
+            raise ValueError(f'Invalid selected validation series: {path}')
+        return s
+    ic = series(required[0], 'ic')
+    rank = series(required[1], 'rank_ic')
+    if not ic.index.equals(rank.index) or not np.isclose(ic.mean(), float(params['validation_mean_ic']), rtol=1e-9, atol=1e-12):
+        raise ValueError('Saved validation metrics do not match selected model')
+    if ic.index.min().year != 2020 or ic.index.max().year != 2024:
+        raise ValueError('Unexpected validation date range')
+    row = {'IC': float(ic.mean()), 'Rank IC': float(rank.mean()), 't(IC)': metric_t(ic),
+           't(Rank IC)': metric_t(rank), 'iid t(IC)': metric_t(ic, False),
+           'iid t(Rank IC)': metric_t(rank, False), 'IC days': len(ic),
+           'Corr.': np.nan, 'Persistence': np.nan, 'Turnover': np.nan,
+           'raven_rows': 0, 'raven_days': 0, 'persistence_pairs': 0, 'turnover_pairs': 0}
+    coefs = selected(required[2])
+    data = root/'data/forecasts/racoon'
+    files = [data/'training'/f'training_{y}.parquet' for y in range(2020,2025)]
+    if not all(f.is_file() for f in files):
+        return row, 'Yearly training partitions missing; IC statistics available from saved CSVs, dynamics unavailable.'
+    frames = []
+    for year, path in zip(range(2020,2025), files):
+        part = metric_panel(pd.read_parquet(path), METRIC_FEATURES+['y'])
+        if not part.ts.dt.year.eq(year).all():
+            raise ValueError(f'Unexpected year in {path}')
+        # Exact dates retained by original common-candidate evaluator, including its purges.
+        part = part.loc[metric_days(part.ts).isin(ic.index)].copy()
+        if part.empty or not np.isfinite(part[METRIC_FEATURES+['y']]).all().all():
+            raise ValueError(f'Invalid validation data in {path}')
+        b = coefs.loc[coefs.year.eq(year)].set_index('feature')['coefficient']
+        if not b.index.is_unique or set(b.index) != set(METRIC_FEATURES) or not np.isfinite(b).all():
+            raise ValueError(f'Missing/invalid annual coefficients for {year}')
+        part['forecast'] = part[METRIC_FEATURES].to_numpy(float) @ b.reindex(METRIC_FEATURES).to_numpy(float)
+        frames.append(part[METRIC_KEYS+['forecast','y']])
+    oof = pd.concat(frames, ignore_index=True).sort_values(METRIC_KEYS)
+    # Check reconstructed predictions reproduce BOTH original daily series.
+    for saved, recalc, label in [(ic, metric_daily_corr(oof, 'forecast', 'y'), 'IC'),
+                                  (rank, metric_daily_corr(oof, 'forecast', 'y', True), 'Rank IC')]:
+        if not saved.index.equals(recalc.index) or not np.allclose(saved, recalc, rtol=1e-7, atol=1e-9):
+            raise ValueError(f'OOF reconstruction failed the saved daily {label} check')
+    row.update(metric_dynamics(oof, split_years=True))
+    row['Corr.'], note, row['raven_rows'], row['raven_days'] = metric_raven(root, 'validation', oof)
+    return row, f'OOF predictions reproduced saved daily IC and Rank IC for {len(ic)} days. Raven: {note}'
+
+
+def metric_test(root, forecast, daily):
+    f = forecast[METRIC_KEYS+['forecast']].copy()
+    row = {'IC': float(daily.ic.mean()), 'Rank IC': float(daily.rank_ic.mean()),
+           't(IC)': metric_t(daily.ic), 't(Rank IC)': metric_t(daily.rank_ic),
+           'iid t(IC)': metric_t(daily.ic,False), 'iid t(Rank IC)': metric_t(daily.rank_ic,False),
+           'IC days': len(daily)}
+    row.update(metric_dynamics(f))
+    row['Corr.'], note, row['raven_rows'], row['raven_days'] = metric_raven(root,'test',f)
+    return row, f'Frozen 2025 forecasts. Raven: {note}'
+
+
+def metric_rows(root, params, forecast, daily):
+    if params['model'] != METRIC_SPEC or float(params['lambda']) != METRIC_LAMBDA:
+        raise ValueError('Unexpected selected model')
+    val, val_note = metric_validation(root,params)
+    test, test_note = metric_test(root,forecast,daily)
+    if val is None:
+        val = {'IC': float(params['validation_mean_ic'])}
+    rows = pd.DataFrame([val,test],index=pd.Index(['2020–2024 OOF','2025 held-out'],name='Period'))
+    return rows, [val_note,test_note]
+
+
+def metric_display(rows):
+    def pair(a,b):
+        if pd.isna(a):
+            return 'NA'
+        return f'{a:.4f} ({b:.1f})' if pd.notna(b) else f'{a:.4f} (NA)'
+    def number(x):
+        return f'{x:.2f}' if pd.notna(x) else 'NA'
+    return pd.DataFrame({'Model':'Racoon', 'IC':[pair(a,b) for a,b in zip(rows.IC,rows['t(IC)'])],
+                         'Rank IC':[pair(a,b) for a,b in zip(rows['Rank IC'],rows['t(Rank IC)'])],
+                         **{k:rows[k].map(number) for k in ['Corr.','Persistence','Turnover']}},index=rows.index)
+
+comparison_rows, comparison_notes = metric_rows(ROOT, p, forecast, daily)
+table(metric_display(comparison_rows))
+```
+
+Parentheses contain Newey--West t-statistics (five observed-day lags). Corr. is the Pearson cross-sectional correlation with Raven on pairwise common forecast keys, averaged by decision time within days and then by day. Raven validation files must contain genuine walk-forward predictions. The local output of `rebuild_raven_oof.py` is discovered automatically when present. If no suitable file is available, Corr. remains NA. Set `RAVEN_VALIDATION_PATH` or `RAVEN_TEST_PATH` to the appropriate Raven Parquet if automatic discovery fails.
+
+Persistence is the mean Pearson correlation of raw scores on common stocks across consecutive observed decision times. Turnover is the mean half-$L_1$ change in demeaned, unit-gross pseudo weights, with absent stocks assigned zero weight. Both include overnight transitions; validation year-fold boundaries are excluded. These conventions are explicit working definitions and must be checked against the team table's definitions. Neither turnover nor the pseudo portfolio is an executable strategy.
+
+```{python}
+counts = comparison_rows.reindex(columns=['IC days','raven_rows','raven_days','persistence_pairs','turnover_pairs']).rename(columns={'raven_rows':'Raven rows','raven_days':'Raven days','persistence_pairs':'Persist. pairs','turnover_pairs':'Turn. pairs'})
+table(counts, 0)
+for note in comparison_notes:
+    display(Markdown(note.replace('_', r'\_')))
+table(comparison_rows[['iid t(IC)','iid t(Rank IC)']], 3)
+```
+
+The final table reports ordinary daily t-statistics as an alternative for checking the team convention; these are not HAC-adjusted.
+
+
+**Interpretation.** Positive IC and rank IC in both periods support out-of-sample predictive ability, although validation statistics are conditional on model selection.
+
+```{python}
+v, t = comparison_rows.iloc[0], comparison_rows.iloc[1]
+if np.isfinite(v['Corr.']) and np.isfinite(t['Corr.']):
+    display(Markdown(f"The average cross-sectional correlation with Raven is {v['Corr.']:.4f} in validation and {t['Corr.']:.4f} in the held-out period. This indicates substantial signal overlap; incremental ensemble value must be assessed on common keys using an independently specified combination, not inferred from standalone IC. "))
+if np.isfinite(v['Persistence']) and np.isfinite(v['Turnover']):
+    display(Markdown(f"Persistence is {v['Persistence']:.4f} in validation and {t['Persistence']:.4f} in the test; proxy turnover is {v['Turnover']:.4f} and {t['Turnover']:.4f}, respectively. These are adjacent-decision diagnostics, not realized turnover of the staggered one-day books. Team conventions must be aligned before comparing model rows."))
+```

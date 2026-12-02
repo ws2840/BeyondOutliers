@@ -1,0 +1,1 @@
+"""Racoon Model: interest rate-conditioned residual alpha."""
