@@ -210,5 +210,5 @@ class Simulator:
 
 
 if __name__ == "__main__":
-    simulator = Simulator('chihuahuan_raven', '2024-01-01', '2024-07-01')  # test period
+    simulator = Simulator('common_raven', '2025-01-01', '2025-12-30')  # test period
     simulator.run()

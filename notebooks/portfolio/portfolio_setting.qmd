@@ -12,7 +12,7 @@ format:
     pdf-engine: pdflatex
 ---
 
-# 1. Portfolio setting
+# 1. Portfolio Setting
 
 - Initial Capital $I_0$: 100M
 
@@ -22,6 +22,7 @@ $$
 U(p) = f^T p - \frac{1}{2a} p^T(L^T \Sigma_F L + D_{specific})p - \frac{1}{2} s^T|p - p_0|
 $$
 
+
 # 3. Scale the Alphas
 
 $$
@@ -30,8 +31,10 @@ $$
 
 We expect the information coefficient (IC) and residual risk (volatility) for a set of alphas to be approximately constant, with the score having mean 0 and standard deviation 1 across the set.
 
-Hence teh alphas should have mean 0 and standard deviation (or scale) of
+Hence the alphas should have mean 0 and standard deviation (or scale) of
 
 $$
 std(\alpha) \sim \text{volatility} \cdot IC
 $$
+
+
