@@ -48,8 +48,8 @@ class Simulator:
 
         self.shares = pd.Series(dtype=float)  # whole shares held per ticker
         self.last_bar = pd.DataFrame(columns=["close", "split_factor", "adjust_factor"], dtype=float)  # per ticker at its last mark
-        self.cash = portfolio_setting.initial_capital
-        self.nav = portfolio_setting.initial_capital        # NAV at the previous close
+        self.cash = self.portfolio_setting.initial_capital
+        self.nav = self.portfolio_setting.initial_capital   # NAV at the previous close
         self.positions, self.trades, self.hours, self.daily = [], [], [], []
 
     def _get_trading_days(self, begin, end):
